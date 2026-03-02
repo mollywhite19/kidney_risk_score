@@ -1,0 +1,838 @@
+---
+title: "Renal Transplant 30-Day Interval Data, Death in 6 months"
+author: "Sharon Zeng, Molly White, Kevin Zhang, Kevin Lazenby, Daniel Ahn, William Parker"
+output: 
+  html_document:
+    toc: yes
+    df_print: paged
+    
+---
+
+<!--1. Import SRTR data -->
+<!--2. Tidy input databases -->
+
+```{r setup, include=FALSE}
+rm(list = ls())
+knitr::opts_chunk$set(echo = TRUE)
+library(pacman)
+library(tidyverse)
+library(Hmisc)
+library(ggplot2)
+library(expss)
+library(haven)
+library(lubridate) # for dates and intervals
+library(knitr)
+library(cowplot)
+library(here)
+library(zoo)
+library(bench) # finding faster fill
+#library(PRISMAstatement) # for COHORT flow chart
+library(r2r)
+library(tictoc)
+library(beepr)
+library(survival) # survSplit for interval analysis
+library(survminer) # Survival plots
+library(gtsummary) # Summary table/Table 1
+library(data.table)
+library(collapse)
+
+
+# Add method to grid.draw in ggsurvplot to export plots from survminer
+grid.draw.ggsurvplot <- function(x){
+  survminer:::print.ggsurvplot(x, newpage = FALSE)
+}
+
+# Point to Rmd file location
+here::i_am("mw_kidney_data_prep_DA_additions.Rmd") 
+
+# Set to TRUE if local rawdata.Rdata (see code chunk below for construction) is most recent one made available to lab from SRTR
+RData_file_loaded <- FALSE
+gc()
+```
+
+# 1. Import data sets from SRTR
+
+If logical value above is set appropriately, this chunk either loads data from source files (i.e. when the lab receives a new release of the SAF from SRTR) or from a saved .RData file.
+
+The starting dataset of patients waitlisted for renal transplant (*cand_kipa.sas7bdat) is from the Scientific Registry of Transplant recipients. <br> As of writing, this was 2023 Q3 data.
+
+```{r load data}
+
+# To import data, save the SAF files in .sas7bdat format to a folder in your working directory. For example, to use the code as currently written, save the SAF files in a folder named pubsaf2206, which should be a subfolder within the working directory for the R project. The variable curr_data_release stores the name of this folder so that the script loads in the data from the correct folder. The relevant code snippet is below.
+
+# change this variable to load in a different releases of the SAF
+curr_data_release <- "pubsaf2506"
+
+if (RData_file_loaded == FALSE) {
+  start_time <- Sys.time()
+  
+  # Patients on waitlist
+  cand_kipa <- read_sas(here::here(curr_data_release, "cand_kipa.sas7bdat"), NULL) %>% zap_formats() %>% zap_labels()
+  
+  # Transplanted patients
+  tx_ki <- read_sas(here::here(curr_data_release, "tx_ki.sas7bdat"), NULL) %>% zap_formats() %>% zap_labels()
+  
+  # Status changes
+  stathist_kipa <- read_sas(here::here(curr_data_release, "stathist_kipa.sas7bdat"), NULL) %>% zap_formats() %>% zap_labels()
+  
+  cand_thor <- read_sas(here::here(curr_data_release, "cand_thor.sas7bdat"), NULL) %>% zap_formats() %>% zap_labels()
+   
+  cand_liin <- read_sas(here::here(curr_data_release, "cand_liin.sas7bdat"), NULL) %>% zap_formats() %>% zap_labels()
+  
+  raw_data_filename <- paste0(curr_data_release, "_raw_ki_data.Rdata")
+  
+  save(cand_kipa, tx_ki, stathist_kipa, cand_thor, cand_liin, file = here::here(curr_data_release, raw_data_filename))
+} else{
+  start_time <- Sys.time()
+  
+  raw_data_filename <- paste0(curr_data_release, "_raw_ki_data.Rdata")
+  
+  load(here::here(curr_data_release, raw_data_filename))
+}
+
+```
+
+
+# 2. Tidy input databases
+* Filter out candidates listed before and after filter dates
+* Filter out pediatric transplant candidates
+* Filter out pancreas-only transplant candidates
+
+```{r apply exclusion criteria}
+
+# change these variables to customize inclusion/exclusion criteria
+# Training set: 2016-2020
+# Test set: 2022-2024
+
+train_date_start <- mdy("05/01/2016") 
+train_date_end <- mdy("04/30/2022")
+train_interval <- interval(train_date_start, train_date_end)
+
+test_date_start <- mdy("05/01/2022") 
+test_date_end <- mdy("05/31/2024")
+test_interval <- interval(test_date_start, test_date_end)
+set_filter = "all"
+
+admin_censor <- as.Date(ifelse(set_filter == "train", train_date_end, test_date_end) + 180)
+
+cand_list <- cand_kipa %>%
+  
+  # Filter to kidney only registrations: 237054
+  filter(WL_ORG == "KI")
+
+# Remove candidates w/ death date prior to listing date (data entry error): 1124484 -> 1123998
+death_before_listing <- cand_list %>% 
+  filter(CAN_LISTING_DT > CAN_DEATH_DT |
+         CAN_LISTING_DT > PERS_OPTN_DEATH_DT |
+         CAN_LISTING_DT > PERS_SSA_DEATH_DT) %>% 
+  dplyr::select(PERS_ID, CAN_LISTING_DT, CAN_DEATH_DT, PERS_OPTN_DEATH_DT, PERS_SSA_DEATH_DT)
+
+cand_list <- cand_list %>% filter(PERS_ID %in% death_before_listing$PERS_ID == FALSE)
+
+# Filter candidates based on inclusion/exclusion criteria
+
+cand_list <- cand_list %>% 
+  filter((CAN_REM_DT >= train_date_start | is.na(CAN_REM_DT)) & CAN_LISTING_DT <= test_date_end) %>%
+  
+  # Create dummy variable for transplant (1 = transplanted)
+  mutate(tx = ifelse(is.na(REC_TX_DT), 0, 1))
+
+cand_list <- cand_list %>%
+  
+  # Remove recipients who were <18 years old at listing: 230731
+  filter((CAN_AGE_IN_MONTHS_AT_LISTING/12) >= 18)
+
+# assign to dataset
+cand_list <- cand_list %>%
+  mutate(split = case_when(ymd(CAN_LISTING_DT) %within% train_interval ~ "train",
+                           ymd(CAN_LISTING_DT) %within% test_interval ~ "test",
+                           TRUE ~ NA))
+
+table(cand_list$split)
+table(is.na(cand_list$split))
+
+# if set_filter is not set to "all", filter to dataset of interest
+if(set_filter != "all"){
+  cand_list <- cand_list %>% 
+    filter(split == set_filter)
+}
+
+num_waitlist <- as.numeric(n_distinct(cand_list$PERS_ID))
+num_registrations <- as.numeric(n_distinct(cand_list$PX_ID))
+
+# Filter tx_ki to PX_IDs using above criteria: 
+tx_list <- tx_ki %>% filter(PX_ID %in% cand_list$PX_ID)
+num_tx <- as.numeric(n_distinct(tx_list$PX_ID))
+
+# Filter status history file using above criteria: 
+stathist <- stathist_kipa %>% filter(PX_ID %in% cand_list$PX_ID)
+n_distinct(stathist_kipa$PX_ID)
+n_distinct(stathist$PX_ID)
+
+
+# Transplants in cand_list but not tx_list
+setdiff(filter(cand_list, tx == 1)$PX_ID, tx_list$PX_ID)
+
+# Transplants in tx_list but not cand_list
+setdiff(tx_list$PX_ID, filter(cand_list, tx == 1)$PX_ID)
+
+nrow(filter(cand_list, tx == 1))
+
+# Save files for quicker import
+#save(cand_list, file = paste0("cand_list1_", set_filter, ".Rdata"))
+#save(stathist, file = paste0("stathist_", set_filter, ".Rdata"))
+#save(tx_list, file = paste0("tx_list1_", set_filter, ".Rdata"))
+# 
+
+
+```
+
+
+```{r missingness check helper function}
+
+# Function to check for variables with many missing values; threshold = 1 means all were missing
+check_missing <- function(df, missingness_threshold = 1){
+  
+  missing_data_check <- tibble(pct_missing = vector(mode = "double", length = ncol(df)), var_names = colnames(df))
+  
+  for (i in 1:ncol(df)) {
+  
+  missing_data_check$pct_missing[i] <-
+    sum(is.na(df[, i])) / nrow(df)
+  }
+  
+  missing_data_check <- missing_data_check %>%
+  filter(pct_missing >= missingness_threshold) %>% 
+  arrange(desc(pct_missing))
+  
+# this line removes variables which do not meet missingness criteria
+  gf <- df %>% select(-missing_data_check$var_names)
+  
+  # print message with variables which were removed
+  if (length(missing_data_check$var_names)>0){
+    message("Removed ", paste0(missing_data_check$var_names, sep = ", "))}
+  else{message("No variables removed")}
+  
+  # return dataset with variables removed
+  return(gf)
+}
+
+```
+
+#Creation of base dataset
+
+The purpose of the following chunk is to create "candidatelist," which is the base dataset that is used to create the time series for our discrete models. This code essentially combines simultaneous registrations at multiple transplant centers into a single registration such that in the final dataset, there is only one PX_ID per candidate during any waitlist period. 
+
+```{r creation of base dataset prior to survsplit}
+
+# Check tx_list for many missing values
+tx_list <- check_missing(tx_list)
+
+# Only selecting additional variables pertinent to waitlist characteristics since recipients are censored at transplant
+tx_list1 <- tx_list %>% select(
+  PERS_ID,
+  PX_ID,
+  PERS_RELIST,
+  PERS_RETX,
+  REC_AGE_IN_MONTHS_AT_TX,
+  REC_HOSP_90_DAYS,
+  REC_TX_ORG_TY,
+  REC_TX_TY,
+  TX_ID,
+  -starts_with("DON")
+)
+
+cand_list <- check_missing(cand_list)
+
+# Select variables from cand_kipa to be used in analysis
+# For the purpose of creating this dataset, if patients did not have a removal date (still on the waiting list by the time data collection was done for the 2023 Q3 SAF), we made the removal date 10/31/2023 as a placeholder so that the "interval" code can be done.
+cand_list1 <- cand_list %>%
+  select(PERS_ID,
+         PX_ID, 
+         REC_TX_DT,
+         PERS_SSA_DEATH_DT, 
+         PERS_OPTN_DEATH_DT,
+         CAN_ACTIVATE_DT,
+         CAN_LISTING_DT,
+         CAN_REM_DT,
+         CAN_REM_CD,
+         CAN_DEATH_DT,
+         CAN_ON_DIAL,
+         CAN_DIAL_DT,
+         tx,
+         CAN_DIAB_TY,
+         CAN_BMI,
+         CAN_GENDER,
+         CAN_RACE_SRTR,
+         CAN_ETHNICITY_SRTR,
+         CAN_ABO,
+         CAN_DGN,
+         CAN_DGN_OSTXT,
+         CAN_PRIMARY_PAY,
+         CAN_AGE_IN_MONTHS_AT_LISTING,
+         CAN_FUNCTN_STAT,
+         split,
+         CAN_LISTING_CTR_CD,
+         DON_TY) %>%
+  mutate(CAN_REM_CD = ifelse(CAN_REM_CD == 15, 3, CAN_REM_CD), 
+         CAN_REM_CD = ifelse(CAN_REM_CD == 7, 2, CAN_REM_CD),
+         CAN_REM_DT = case_when(
+           is.na(CAN_REM_DT) ~ mdy("06/30/2025"),
+           TRUE ~ CAN_REM_DT))
+
+stathist1 <- stathist_kipa %>% select(c("PX_ID", "CANHX_STAT_CD", "CANHX_BEGIN_DT", "CANHX_END_DT")) %>%
+  mutate(CANHX_STAT_CD = case_when(
+    CANHX_STAT_CD == 4020 | CANHX_STAT_CD == 4050 | CANHX_STAT_CD == 4060 ~ 1,
+    TRUE ~ 0))
+
+#This code creates a data frame of all candidates in our cohort who have obtained medically urgent status at least once while on the waitlist. 
+
+cand_list1 <- cand_list1 %>% left_join(stathist1, by = "PX_ID") %>% group_by(PX_ID) %>% arrange(PX_ID, CANHX_BEGIN_DT) %>% 
+  mutate(
+    MEDICALLYURGENT = case_when(
+      any(CANHX_STAT_CD == 1) ~ 1,
+      TRUE ~ 0))
+
+#Confirmed with SRTR that CANHX_STAT_CD value of 4020, 4050, or 4060 corresponded to "medically urgent" status, defined as having exhausted all possible renal replacement modalities other than a kidney transplant. 
+
+#Code below isolates candidates who have had only one registration. About 180K out of ~230K listings in our cohort have only a single registration on the waiting list. 
+singlelist <- cand_list1 %>%
+  left_join(tx_list1, by = "PX_ID") %>%
+  group_by(PERS_ID.x) %>% filter(n() == 1)
+
+#Code below isolates candidates who have more than one registration on the kidney waiting list as demonstrated by more than one of the same PERS_ID seen. The goal for the final dataset is to combine all simultaneous registrations on the kidney waiting list into a single registration. We created a variable called OVERLAPPING that identifies whether multiple time periods overlap with each other. We created a variable called TRANSFER that refers to candidates who were transferred from one transplant center to another. We assumed that if, for example, there were two registrations associated with the same PERS_ID but they did not overlap temporally, then they were completely separate registrations and should not be combined into a single registration. 
+multilist <- cand_list1 %>%
+  left_join(tx_list1, by = "PX_ID") %>%
+  group_by(PERS_ID.x) %>% filter(n() > 1) %>%
+  arrange(PERS_ID.x, CAN_LISTING_DT) %>%
+  mutate(Int = interval(CAN_LISTING_DT, CAN_REM_DT),
+         OVERLAPPING = map(seq_along(Int), function(x){
+           y = setdiff(seq_along(Int), x)
+           return(any(int_overlaps(Int[x], Int[y])))}),
+         TRANSFER = case_when(
+           any(CAN_REM_CD == 2) ~ 1,
+           all(CAN_REM_CD != 2) ~ 2,
+           TRUE ~ 3),
+         OVERLAPGROUP = case_when(
+           all(OVERLAPPING == FALSE) ~ 1,
+           all(OVERLAPPING == TRUE) ~ 2,
+           TRUE ~ 3))
+
+#This code identifies candidates with multiple registrations that are all temporally separate. No need to combine these registrations into one. For example, a single person (PERS_ID) may have three registrations (three different PX_IDs), but if they were all in different time periods, than they are all separate registrations. Theoretically, this person could have a kidney transplant from each of these three registrations.
+multilist_nooverlap <- multilist %>% filter(OVERLAPGROUP == 1) %>% select(-c("Int", "OVERLAPPING", "TRANSFER", "OVERLAPGROUP"))
+
+#This code identifies candidates with some registrations that overlap temporally, but not all of them. By definition, these candidates have to have >2 registrations because candidates with 2 registrations either overlap or do not. 
+multilist_someoverlap <- multilist %>% filter(OVERLAPGROUP == 3)
+
+#Isolates registrations that do not overlap temporally
+multilist_someoverlap1 <- multilist_someoverlap %>% filter(OVERLAPPING == FALSE) %>% select(-c("Int", "OVERLAPPING", "TRANSFER", "OVERLAPGROUP"))
+
+#Isolates the registrations that do overlap temporally and should be combined into a single registration
+multilist_someoverlap2 <- multilist_someoverlap %>% filter(OVERLAPPING == TRUE)
+
+#Among the registrations that overlap temporally, identify the ones that are due to transfers to another transplant center. Then among these, identify whether any of the registrations was associated with a DDKT or LDKT. 
+multilist_someoverlap2.1 <- multilist_someoverlap2 %>% filter(any(CAN_REM_CD == 2)) %>% arrange(PERS_ID.x, CAN_REM_CD) %>%
+  mutate(GROUP = case_when(
+    any(CAN_REM_CD == 3) | any(CAN_REM_CD == 4) ~ 1,
+    TRUE ~ 2))
+
+#From above, combine overlapping registrations into a single registration by making CAN_LISTING_DT the earliest of any of the registrations and the CAN_REM_DT as the transplant date.
+multilist_someoverlap2.1.1 <- multilist_someoverlap2.1 %>% filter(GROUP == 1) %>%
+  mutate(CAN_LISTING_DT = min(CAN_LISTING_DT, na.rm = TRUE),
+         CAN_DIAL_DT = min(CAN_DIAL_DT, na.rm = TRUE),
+         CAN_DIAL_DT = ifelse(is.infinite(CAN_DIAL_DT), NA, CAN_DIAL_DT),
+         CAN_DIAL_DT = as.Date(CAN_DIAL_DT, origin = "1970-01-01")) %>%
+  filter(CAN_REM_CD == 3 | CAN_REM_CD == 4) %>% select(-c("Int", "OVERLAPPING", "TRANSFER", "OVERLAPGROUP", "GROUP"))
+
+#Same as above but there is no transplant so the CAN_REM_DT is essentially the last CAN_REM_DT recorded for any of the overlapping registrations
+multilist_someoverlap2.1.2 <- multilist_someoverlap2.1 %>% filter(GROUP == 2) %>%
+  mutate(CAN_LISTING_DT = min(CAN_LISTING_DT, na.rm = TRUE),
+         CAN_DIAL_DT = min(CAN_DIAL_DT, na.rm = TRUE),
+         CAN_DIAL_DT = ifelse(is.infinite(CAN_DIAL_DT), NA, CAN_DIAL_DT),
+         CAN_DIAL_DT = as.Date(CAN_DIAL_DT, origin = "1970-01-01"),
+         CAN_REM_DT = max(CAN_REM_DT, na.rm = TRUE)) %>%
+  slice(n()) %>% select(-c("Int", "OVERLAPPING", "TRANSFER", "OVERLAPGROUP", "GROUP"))
+
+
+#This code is for patients whose registrations are overlapping temporally but none of them are transfers between transplant centers. This establishes various groups. The reason for this code is that even though several time periods may be coded as OVERLAPPING = TRUE, they are not necessarily simultaneous. Take the example of a person who has 4 registrations. While they may all be coded as OVERLAPPING = TRUE, this does not differentiate between all 4 registrations taking place at the same time and 2 registrations happening simultaneously at one time and the other 2 simultaneously at another. For example, a patient having 2 registrations simultaneously in 2020 and then 2 registrations simultaneously in 2022 is clearly different from a patient having 4 registrations simultaneously in 2020. The following code identifies this difference.
+multilist_someoverlap2.2 <- multilist_someoverlap2 %>% filter(all(CAN_REM_CD != 2)) %>%
+  mutate(GROUP1 = case_when(
+    sum(CAN_REM_CD == 4) == 1 & !all(CAN_REM_CD == 3) ~ 1,
+    sum(CAN_REM_CD == 3) == 1 & !all(CAN_REM_CD == 4) ~ 2,
+    sum(CAN_REM_CD == 4) > 1 & !all(CAN_REM_CD == 3) ~ 3,
+    sum(CAN_REM_CD == 3) > 1 & !all(CAN_REM_CD == 4) ~ 4,
+    any(CAN_REM_CD == 3) & any(CAN_REM_CD == 4) ~ 5,
+    TRUE ~ 6
+  ))
+
+multilist_someoverlap2.2.1 <- multilist_someoverlap2.2 %>% filter(GROUP1 == 1) %>% 
+  mutate(CAN_LISTING_DT = min(CAN_LISTING_DT, na.rm = TRUE),
+         CAN_DIAL_DT = min(CAN_DIAL_DT, na.rm = TRUE),
+         CAN_DIAL_DT = ifelse(is.infinite(CAN_DIAL_DT), NA, CAN_DIAL_DT),
+         CAN_DIAL_DT = as.Date(CAN_DIAL_DT, origin = "1970-01-01")) %>%
+  filter(CAN_REM_CD == 4) %>% select(-c("Int", "OVERLAPPING", "TRANSFER", "OVERLAPGROUP", "GROUP1"))
+
+multilist_someoverlap2.2.2 <- multilist_someoverlap2.2 %>% filter(GROUP1 == 2) %>% 
+  mutate(CAN_LISTING_DT = min(CAN_LISTING_DT, na.rm = TRUE),
+         CAN_DIAL_DT = min(CAN_DIAL_DT, na.rm = TRUE),
+         CAN_DIAL_DT = ifelse(is.infinite(CAN_DIAL_DT), NA, CAN_DIAL_DT),
+         CAN_DIAL_DT = as.Date(CAN_DIAL_DT, origin = "1970-01-01")) %>%
+  filter(CAN_REM_CD == 3) %>% select(-c("Int", "OVERLAPPING", "TRANSFER", "OVERLAPGROUP", "GROUP1"))
+
+multilist_someoverlap2.2.3 <- multilist_someoverlap2.2 %>% filter(GROUP1 == 3) %>%
+  arrange(PERS_ID.x, CAN_REM_CD) %>% mutate(COUNTER = row_number()) %>%
+  mutate(GROUP2 = case_when(
+    COUNTER == 1 ~ 1,
+    COUNTER == 2 ~ 2,
+    CAN_REM_CD == 14 & COUNTER != 1 & COUNTER != 2 & abs(as.numeric(difftime(first(CAN_REM_DT), CAN_REM_DT, units = "days"))) <= 30 ~ 1,
+    CAN_REM_CD == 14 & COUNTER != 1 & COUNTER != 2 & abs(as.numeric(difftime(nth(CAN_REM_DT, 2), CAN_REM_DT, units = "days"))) <= 30 ~ 2,
+    CAN_REM_CD == 4 & COUNTER != 1 & COUNTER != 2 ~ 3
+  )) %>% ungroup() %>% group_by(PERS_ID.x, GROUP2) %>%
+  mutate(CAN_LISTING_DT = min(CAN_LISTING_DT, na.rm = TRUE),
+         CAN_DIAL_DT = min(CAN_DIAL_DT, na.rm = TRUE),
+         CAN_DIAL_DT = ifelse(is.infinite(CAN_DIAL_DT), NA, CAN_DIAL_DT),
+         CAN_DIAL_DT = as.Date(CAN_DIAL_DT, origin = "1970-01-01")) %>% filter(CAN_REM_CD == 4) %>% ungroup() %>%
+  select(-c("Int", "OVERLAPPING", "TRANSFER", "OVERLAPGROUP", "GROUP1", "GROUP2", "COUNTER"))
+
+multilist_someoverlap2.2.4 <- multilist_someoverlap2.2 %>% filter(GROUP1 == 4) %>%
+  arrange(PERS_ID.x, CAN_REM_CD) %>% mutate(COUNTER = row_number()) %>%
+  mutate(GROUP2 = case_when(
+    COUNTER == 1 ~ 1,
+    COUNTER == 2 ~ 2,
+    CAN_REM_CD == 14 & COUNTER != 1 & COUNTER != 2 & abs(as.numeric(difftime(first(CAN_REM_DT), CAN_REM_DT, units = "days"))) <= 30 ~ 1,
+    CAN_REM_CD == 14 & COUNTER != 1 & COUNTER != 2 & abs(as.numeric(difftime(nth(CAN_REM_DT, 2), CAN_REM_DT, units = "days"))) <= 30 ~ 2,
+  )) %>% ungroup() %>% group_by(PERS_ID.x, GROUP2) %>%
+  mutate(CAN_LISTING_DT = min(CAN_LISTING_DT, na.rm = TRUE),
+         CAN_DIAL_DT = min(CAN_DIAL_DT, na.rm = TRUE),
+         CAN_DIAL_DT = ifelse(is.infinite(CAN_DIAL_DT), NA, CAN_DIAL_DT),
+         CAN_DIAL_DT = as.Date(CAN_DIAL_DT, origin = "1970-01-01")) %>% filter(CAN_REM_CD == 3) %>% ungroup() %>%
+  select(-c("Int", "OVERLAPPING", "TRANSFER", "OVERLAPGROUP", "GROUP1", "GROUP2", "COUNTER"))
+
+multilist_someoverlap2.2.5 <- multilist_someoverlap2.2 %>% filter(GROUP1 == 5) %>%
+  arrange(PERS_ID.x, CAN_REM_CD) %>% mutate(COUNTER = row_number()) %>%
+  mutate(GROUP2 = case_when(
+    COUNTER == 1 ~ 1,
+    COUNTER == 2 ~ 2,
+    CAN_REM_CD == 14 & COUNTER != 1 & COUNTER != 2 & abs(as.numeric(difftime(first(CAN_REM_DT), CAN_REM_DT, units = "days"))) <= 30 ~ 1,
+    CAN_REM_CD == 14 & COUNTER != 1 & COUNTER != 2 & abs(as.numeric(difftime(nth(CAN_REM_DT, 2), CAN_REM_DT, units = "days"))) <= 30 ~ 2,
+  )) %>% ungroup() %>% group_by(PERS_ID.x, GROUP2) %>%
+  mutate(CAN_LISTING_DT = min(CAN_LISTING_DT, na.rm = TRUE),
+         CAN_DIAL_DT = min(CAN_DIAL_DT, na.rm = TRUE),
+         CAN_DIAL_DT = ifelse(is.infinite(CAN_DIAL_DT), NA, CAN_DIAL_DT),
+         CAN_DIAL_DT = as.Date(CAN_DIAL_DT, origin = "1970-01-01")) %>% filter(CAN_REM_CD == 3 | CAN_REM_CD == 4) %>% ungroup() %>%
+  select(-c("Int", "OVERLAPPING", "TRANSFER", "OVERLAPGROUP", "GROUP1", "GROUP2", "COUNTER"))
+
+multilist_someoverlap2.2.6 <- multilist_someoverlap2.2 %>% filter(GROUP1 == 6) %>%
+  mutate(CAN_LISTING_DT = min(CAN_LISTING_DT, na.rm = TRUE),
+         CAN_DIAL_DT = min(CAN_DIAL_DT, na.rm = TRUE),
+         CAN_DIAL_DT = ifelse(is.infinite(CAN_DIAL_DT), NA, CAN_DIAL_DT),
+         CAN_DIAL_DT = as.Date(CAN_DIAL_DT, origin = "1970-01-01"),
+         CAN_REM_DT = max(CAN_REM_DT, na.rm = TRUE)) %>% filter(row_number() == 1) %>%
+  select(-c("Int", "OVERLAPPING", "TRANSFER", "OVERLAPGROUP", "GROUP1"))
+
+#This code identifies candidates who have multiple registrations that ALL overlap temporally. The code for combining these registrations into a single registration is essentially the same as above for the patients in the "Some Overlap Group" with registrations that are overlapping.
+multilist_overlap <- multilist %>% filter(OVERLAPGROUP == 2)
+
+multilist_overlap1 <- multilist_overlap %>% filter(TRANSFER != 1) %>% 
+  mutate(GROUP1 = case_when(
+    sum(CAN_REM_CD == 4) == 1 & !all(CAN_REM_CD == 3) ~ 1,
+    sum(CAN_REM_CD == 3) == 1 & !all(CAN_REM_CD == 4) ~ 2,
+    sum(CAN_REM_CD == 4) > 1 & !all(CAN_REM_CD == 3) ~ 3,
+    sum(CAN_REM_CD == 3) > 1 & !all(CAN_REM_CD == 4) ~ 4,
+    any(CAN_REM_CD == 3) & any(CAN_REM_CD == 4) ~ 5,
+    TRUE ~ 6))
+
+multilist_overlap1.1 <- multilist_overlap1 %>% filter(GROUP1 == 1) %>% 
+  mutate(CAN_LISTING_DT = min(CAN_LISTING_DT, na.rm = TRUE),
+         CAN_DIAL_DT = min(CAN_DIAL_DT, na.rm = TRUE),
+         CAN_DIAL_DT = ifelse(is.infinite(CAN_DIAL_DT), NA, CAN_DIAL_DT),
+         CAN_DIAL_DT = as.Date(CAN_DIAL_DT, origin = "1970-01-01")) %>% 
+  filter(CAN_REM_CD == 4) %>% select(-c("Int", "OVERLAPPING", "TRANSFER", "OVERLAPGROUP", "GROUP1"))
+
+multilist_overlap1.2 <- multilist_overlap1 %>% filter(GROUP1 == 2) %>% 
+  mutate(CAN_LISTING_DT = min(CAN_LISTING_DT, na.rm = TRUE),
+         CAN_DIAL_DT = min(CAN_DIAL_DT, na.rm = TRUE),
+         CAN_DIAL_DT = ifelse(is.infinite(CAN_DIAL_DT), NA, CAN_DIAL_DT),
+         CAN_DIAL_DT = as.Date(CAN_DIAL_DT, origin = "1970-01-01")) %>%
+  filter(CAN_REM_CD == 3) %>% select(-c("Int", "OVERLAPPING", "TRANSFER", "OVERLAPGROUP", "GROUP1"))
+
+multilist_overlap1.3 <- multilist_overlap1 %>% filter(GROUP1 == 3) %>%
+  arrange(PERS_ID.x, CAN_REM_CD) %>% mutate(COUNTER = row_number()) %>%
+  mutate(GROUP2 = case_when(
+    COUNTER == 1 ~ 1,
+    COUNTER == 2 ~ 2,
+    CAN_REM_CD == 14 & COUNTER != 1 & COUNTER != 2 & abs(as.numeric(difftime(first(CAN_REM_DT), CAN_REM_DT, units = "days"))) <= 30 ~ 1,
+    CAN_REM_CD == 14 & COUNTER != 1 & COUNTER != 2 & abs(as.numeric(difftime(nth(CAN_REM_DT, 2), CAN_REM_DT, units = "days"))) <= 30 ~ 2,
+    CAN_REM_CD == 4 & COUNTER != 1 & COUNTER != 2 ~ 3
+  )) %>% ungroup() %>% group_by(PERS_ID.x, GROUP2) %>%
+  mutate(CAN_LISTING_DT = min(CAN_LISTING_DT, na.rm = TRUE),
+         CAN_DIAL_DT = min(CAN_DIAL_DT, na.rm = TRUE),
+         CAN_DIAL_DT = ifelse(is.infinite(CAN_DIAL_DT), NA, CAN_DIAL_DT),
+         CAN_DIAL_DT = as.Date(CAN_DIAL_DT, origin = "1970-01-01")) %>% filter(CAN_REM_CD == 4) %>% ungroup() %>%
+  select(-c("Int", "OVERLAPPING", "TRANSFER", "OVERLAPGROUP", "GROUP1", "GROUP2", "COUNTER"))
+
+multilist_overlap1.4 <- multilist_overlap1 %>% filter(GROUP1 == 4) %>%
+  arrange(PERS_ID.x, CAN_REM_CD) %>% mutate(COUNTER = row_number()) %>%
+  mutate(GROUP2 = case_when(
+    COUNTER == 1 ~ 1,
+    COUNTER == 2 ~ 2,
+    CAN_REM_CD == 14 & COUNTER != 1 & COUNTER != 2 & abs(as.numeric(difftime(first(CAN_REM_DT), CAN_REM_DT, units = "days"))) <= 30 ~ 1,
+    CAN_REM_CD == 14 & COUNTER != 1 & COUNTER != 2 & abs(as.numeric(difftime(nth(CAN_REM_DT, 2), CAN_REM_DT, units = "days"))) <= 30 ~ 2,
+  )) %>% ungroup() %>% group_by(PERS_ID.x, GROUP2) %>%
+  mutate(CAN_LISTING_DT = min(CAN_LISTING_DT, na.rm = TRUE),
+         CAN_DIAL_DT = min(CAN_DIAL_DT, na.rm = TRUE),
+         CAN_DIAL_DT = ifelse(is.infinite(CAN_DIAL_DT), NA, CAN_DIAL_DT),
+         CAN_DIAL_DT = as.Date(CAN_DIAL_DT, origin = "1970-01-01")) %>% filter(CAN_REM_CD == 3) %>% ungroup() %>%
+  select(-c("Int", "OVERLAPPING", "TRANSFER", "OVERLAPGROUP", "GROUP1", "GROUP2", "COUNTER"))
+
+multilist_overlap1.5 <- multilist_overlap1 %>% filter(GROUP1 == 5) %>%
+  arrange(PERS_ID.x, CAN_REM_CD) %>% mutate(COUNTER = row_number()) %>%
+  mutate(GROUP2 = case_when(
+    COUNTER == 1 ~ 1,
+    COUNTER == 2 ~ 2,
+    CAN_REM_CD == 14 & COUNTER != 1 & COUNTER != 2 & abs(as.numeric(difftime(first(CAN_REM_DT), CAN_REM_DT, units = "days"))) <= 30 ~ 1,
+    CAN_REM_CD == 14 & COUNTER != 1 & COUNTER != 2 & abs(as.numeric(difftime(nth(CAN_REM_DT, 2), CAN_REM_DT, units = "days"))) <= 30 ~ 2,
+  )) %>% ungroup() %>% group_by(PERS_ID.x, GROUP2) %>%
+  mutate(CAN_LISTING_DT = min(CAN_LISTING_DT, na.rm = TRUE),
+         CAN_DIAL_DT = min(CAN_DIAL_DT, na.rm = TRUE),
+         CAN_DIAL_DT = ifelse(is.infinite(CAN_DIAL_DT), NA, CAN_DIAL_DT),
+         CAN_DIAL_DT = as.Date(CAN_DIAL_DT, origin = "1970-01-01")) %>% filter(CAN_REM_CD == 3 | CAN_REM_CD == 4) %>% ungroup() %>%
+  select(-c("Int", "OVERLAPPING", "TRANSFER", "OVERLAPGROUP", "GROUP1", "GROUP2", "COUNTER"))
+
+multilist_overlap1.6 <- multilist_overlap1 %>% filter(GROUP1 == 6) %>%
+  mutate(CAN_LISTING_DT = min(CAN_LISTING_DT, na.rm = TRUE),
+         CAN_DIAL_DT = min(CAN_DIAL_DT, na.rm = TRUE),
+         CAN_DIAL_DT = ifelse(is.infinite(CAN_DIAL_DT), NA, CAN_DIAL_DT),
+         CAN_DIAL_DT = as.Date(CAN_DIAL_DT, origin = "1970-01-01"),
+         CAN_REM_DT = max(CAN_REM_DT, na.rm = TRUE)) %>% filter(row_number() == 1) %>%
+  select(-c("Int", "OVERLAPPING", "TRANSFER", "OVERLAPGROUP", "GROUP1"))
+  
+multilist_overlap2 <- multilist_overlap %>% filter(TRANSFER == 1) %>% arrange(PERS_ID.x, CAN_REM_CD) %>% 
+  mutate(GROUP = case_when(
+    any(CAN_REM_CD == 3) | any(CAN_REM_CD == 4) ~ 1,
+    TRUE ~ 2))
+
+multilist_overlap2.1 <- multilist_overlap2 %>% filter(GROUP == 1) %>%
+  mutate(CAN_LISTING_DT = min(CAN_LISTING_DT, na.rm = TRUE),
+         CAN_DIAL_DT = min(CAN_DIAL_DT, na.rm = TRUE),
+         CAN_DIAL_DT = ifelse(is.infinite(CAN_DIAL_DT), NA, CAN_DIAL_DT),
+         CAN_DIAL_DT = as.Date(CAN_DIAL_DT, origin = "1970-01-01")) %>%
+  filter(CAN_REM_CD == 3 | CAN_REM_CD == 4) %>% select(-c("Int", "OVERLAPPING", "TRANSFER", "OVERLAPGROUP", "GROUP"))
+
+multilist_overlap2.2 <- multilist_overlap2 %>% filter(GROUP == 2) %>%
+  mutate(CAN_LISTING_DT = min(CAN_LISTING_DT, na.rm = TRUE),
+         CAN_DIAL_DT = min(CAN_DIAL_DT, na.rm = TRUE),
+         CAN_DIAL_DT = ifelse(is.infinite(CAN_DIAL_DT), NA, CAN_DIAL_DT),
+         CAN_DIAL_DT = as.Date(CAN_DIAL_DT, origin = "1970-01-01"),
+         CAN_REM_DT = max(CAN_REM_DT, na.rm = TRUE)) %>% slice(n()) %>%
+  select(-c("Int", "OVERLAPPING", "TRANSFER", "OVERLAPGROUP", "GROUP"))
+
+
+#This code combines all of the above datasets into a single candidate_list, which accomplishes our goal of creating a dataframe in which there is only one PX_ID per PERS_ID at a particular waiting time. 
+candidate_list <- rbind(singlelist, multilist_nooverlap, multilist_someoverlap1, multilist_someoverlap2.1.1, multilist_someoverlap2.1.2,
+                        multilist_someoverlap2.2.1, multilist_someoverlap2.2.2, multilist_someoverlap2.2.3, multilist_someoverlap2.2.4,
+                        multilist_someoverlap2.2.5, multilist_someoverlap2.2.6, multilist_overlap1.1, multilist_overlap1.2, multilist_overlap1.3,
+                        multilist_overlap1.4, multilist_overlap1.5, multilist_overlap1.6, multilist_overlap2.1, multilist_overlap2.2) %>%
+  arrange(PERS_ID.x, CAN_LISTING_DT) %>% select(-c("PERS_ID.y")) %>% rename(PERS_ID = PERS_ID.x) %>% ungroup() %>% group_by(PERS_ID) %>%
+  mutate(REGISTRATION_PERIOD = row_number()) %>% arrange(PERS_ID, REGISTRATION_PERIOD)
+
+
+#We wanted to create a way to identify whether candidates in our cohort are listed for another solid organ other than kidney and when. We identified all other solid organ waiting lists through the 2023 Q3 SAF (pancreas, heart, lung, liver, intestine) and combined them into "solidorgan."
+
+pancreas <- cand_kipa %>% filter(WL_ORG == "PA") %>% select(c("PERS_ID", "WL_ORG", "CAN_LISTING_DT", "CAN_REM_DT", "CAN_REM_CD", "REC_TX_DT"))
+liin <- cand_liin %>% select(c("PERS_ID", "WL_ORG", "CAN_LISTING_DT", "CAN_REM_DT", "CAN_REM_CD", "REC_TX_DT"))
+thor <- cand_thor %>% select(c("PERS_ID", "WL_ORG", "CAN_LISTING_DT", "CAN_REM_DT", "CAN_REM_CD", "REC_TX_DT"))
+solidorgan <- rbind(pancreas, liin, thor) %>% rename(MULTI_ORGAN_LISTING_DT = CAN_LISTING_DT, MULTI_ORGAN_REMOVAL_DT = CAN_REM_DT, 
+                                                     PRIOR_ORGAN_TRANSPLANT_DT = REC_TX_DT, PRIOR_REM_CD = CAN_REM_CD) %>%
+  mutate(MULTI_ORGAN_REMOVAL_DT = case_when(
+    !is.na(WL_ORG) & is.na(MULTI_ORGAN_REMOVAL_DT) ~ mdy("05/31/2025"),
+    TRUE ~ MULTI_ORGAN_REMOVAL_DT))
+
+#This code left joins our candidate_list with "solidorgan." We created a variable MULTI_ORGAN that is equivalent to 1 if a candidate is already on a solid organ waiting list when they are listed for a kidney or if they are listed for another solid organ while on the kidney waiting list. If equivalent to 1, MULTI_ORGAN is always associated with a MULTI_ORGAN_LISTING_DT, which can be used for censoring. Of note, these variables account for the earliest time that a patient is listed for another solid organ. There are cases where patients can be listed for two solid organs in addition to a kidney, such as a heart and a liver. In these cases, MULTI_ORGAN = 1 for whichever of the heart and liver the patient is listed earlier. IT IS IMPORTANT TO NOTE that MULTI_ORGAN is not equal to 1 in cases of prior transplants. For example, if a patient is listed from 2022 to 2023 and had a kidney transplant in 1998, MULTI_ORGAN is not equal to 1. 
+
+candidate_list <- merge(candidate_list, solidorgan, by = "PERS_ID", all.x = TRUE) %>% group_by(PERS_ID, PX_ID) %>%
+  mutate(MULTI_ORGAN = case_when(
+    is.na(WL_ORG) | is.na(MULTI_ORGAN_LISTING_DT) ~ 0,
+    CAN_LISTING_DT > MULTI_ORGAN_LISTING_DT & CAN_LISTING_DT > MULTI_ORGAN_REMOVAL_DT ~ 0,
+    CAN_LISTING_DT >= MULTI_ORGAN_LISTING_DT & CAN_LISTING_DT <= MULTI_ORGAN_REMOVAL_DT ~ 1,
+    CAN_LISTING_DT < MULTI_ORGAN_LISTING_DT & CAN_REM_DT < MULTI_ORGAN_REMOVAL_DT ~ 0,
+    CAN_LISTING_DT <= MULTI_ORGAN_LISTING_DT & CAN_REM_DT >= MULTI_ORGAN_LISTING_DT ~ 1
+  )) %>% ungroup() %>% group_by(PX_ID)
+
+#For candidates listed on other solid organ waiting lists, this code selects for the earliest multi organ listing date. 
+candidate_list_multiorgan <- candidate_list %>% filter(any(MULTI_ORGAN == 1)) %>% filter(MULTI_ORGAN == 1) %>%
+  arrange(PX_ID, MULTI_ORGAN_LISTING_DT) %>% slice(1)
+
+candidate_list_singleorgan <- candidate_list %>% filter(all(MULTI_ORGAN == 0)) %>% slice(1)
+
+#This is our final base dataset. We create a variable PREV_TX which denotes whether patient has previously received a solid organ transplant.
+candidatelist <- rbind(candidate_list_multiorgan, candidate_list_singleorgan) %>% ungroup() %>% group_by(PERS_ID) %>% arrange(PERS_ID, REGISTRATION_PERIOD) %>%
+  mutate(PREV_TX = case_when(
+    !is.na(PRIOR_ORGAN_TRANSPLANT_DT) & PRIOR_ORGAN_TRANSPLANT_DT < CAN_LISTING_DT ~ 1,
+    TRUE ~ 0))
+
+```
+
+
+``` {r medically urgent patients}
+
+#Before we convert the candidatelist into a discrete month-long observations, we need to left join "candidatelist" with "medicallyurgent," which is the dataset of candidates who had medically urgent status at least once during their waitlisting. This will help us determine whether 
+
+# candidatelist1 <- merge(candidatelist, medicallyurgent, by = "PERS_ID", all.x = TRUE) %>% group_by(PERS_ID) %>% mutate(MEDICALLYURGENT = case_when(
+#   any(CANHX_STAT_CD == 1) ~ 1,
+#   TRUE ~ 0))
+# 
+# 
+# stathist1 <- stathist_kipa2025q2 %>% select(c("PX_ID", "CANHX_STAT_CD", "CANHX_BEGIN_DT", "CANHX_END_DT")) %>%
+#   mutate(CANHX_STAT_CD = case_when(
+#     CANHX_STAT_CD == 4020 | CANHX_STAT_CD == 4050 | CANHX_STAT_CD == 4060 ~ 1,
+#     TRUE ~ 0))
+# 
+# #This code creates a data frame of all candidates in our cohort who have obtained medically urgent status at least once while on the waitlist. 
+# medicallyurgent <- merge(cand_list1, stathist1, by = "PX_ID", all.x = TRUE) %>% arrange(PX_ID, CANHX_BEGIN_DT) %>%
+#   group_by(PX_ID) %>% filter(any(CANHX_STAT_CD == 1)) %>% ungroup() %>% select(c("PERS_ID", "CANHX_STAT_CD", "CANHX_BEGIN_DT", "CANHX_END_DT"))
+# 
+# 
+# 
+# #We created "medicallyurgent" dataset from stathist_kipa, which you can link to cand_kipa only by using PX_ID, not PERS_ID. In the process of combining multiple registrations in the previous code chunk, the PX_ID is obliterated, and the only identifying variable that is reliable is PERS_ID. To left join "medicallyurgent" to "candidatelist," we used PERS_ID. In the case that there are multiple registrations per PERS_ID, the following code helps distinguish which of the registrations is associated with medically urgent status. 
+# medurgcandidates <- candidatelist1 %>% filter(MEDICALLYURGENT == 1) %>%
+#   ungroup %>% group_by(PERS_ID, PX_ID) %>% arrange(PERS_ID, PX_ID, CANHX_BEGIN_DT) %>% mutate(
+#     CANHX_END_DT = case_when(
+#       is.na(CANHX_END_DT) ~ mdy("05/31/2025"),
+#       TRUE ~ CANHX_END_DT),
+#     OVERLAP = int_overlaps(interval(CAN_LISTING_DT, CAN_REM_DT),
+#                            interval(CANHX_BEGIN_DT, CANHX_END_DT)))
+# 
+# medurgcandidates1 <- medurgcandidates %>% group_by(PERS_ID, PX_ID) %>% filter(any(OVERLAP == FALSE)) %>% mutate(MEDICALLYURGENT = 0) %>% filter(row_number() == 1) %>% select(-c(OVERLAP)) %>% ungroup()
+# 
+# nonmedurgcandidates <- candidatelist1 %>% filter(MEDICALLYURGENT == 0)
+# 
+# nonmedurgcandidates <- rbind(medurgcandidates1, nonmedurgcandidates)
+# rm(list = setdiff(ls(), c("medurgcandidates", "nonmedurgcandidates")))
+# ls()
+# ```
+# 
+# 
+# 
+# 
+# ``` {r survsplit medically urgent}
+# #The following code splits up only the candidates who are medically urgent into month-long observations.
+# set_filter = "all"
+# train_date_start <- mdy("5/31/2016") 
+# train_date_end <- mdy("5/31/2020")
+# train_interval <- interval(train_date_start, train_date_end)
+# 
+# test_date_start <- mdy("6/30/2020") 
+# test_date_end <- mdy("5/31/2022")
+# test_interval <- interval(test_date_start, test_date_end)
+# admin_censor <- as.Date(ifelse(set_filter == "train", train_date_end, test_date_end) + 180)
+# 
+# medurgcandidates <- medurgcandidates %>% filter(all(OVERLAP == TRUE)) %>% ungroup() %>%
+#   group_by(PERS_ID, GROUP = rleid(CANHX_STAT_CD)) %>% mutate(sequence_group = seq_along(CANHX_STAT_CD)) %>% ungroup() %>% 
+#   mutate(COUNT = accumulate(sequence_group[-1], .init = 1,
+#                             ~ if(.y == 1) {.x + 1} else {.x})) %>% group_by(COUNT) %>%
+#   mutate(CANHX_BEGIN_DT = first(CANHX_BEGIN_DT), CANHX_END_DT = last(CANHX_END_DT)) %>% filter(row_number() == 1) %>% ungroup() %>% group_by(PERS_ID)
+# 
+# 
+# 
+# 
+# 
+# medurgcandidates <- medurgcandidates %>%
+#   mutate(dt_dialysis = CAN_DIAL_DT) %>%
+#   mutate(dt_list = CAN_LISTING_DT) %>%
+#   mutate(dt_delist = CAN_REM_DT) %>%
+#   mutate(dt_tx = REC_TX_DT) %>%
+#   mutate(dt_death = min(PERS_SSA_DEATH_DT, PERS_OPTN_DEATH_DT, CAN_DEATH_DT, na.rm = TRUE)) %>%
+#   mutate(delist_to_death = ifelse(is.na(dt_tx) == TRUE, dt_death - dt_delist, NA)) %>%
+#   mutate(dt_censor = case_when(
+#     delist_to_death > 180 ~ dt_delist,
+#     is.na(dt_tx) == TRUE & is.na(dt_death) == TRUE & is.na(dt_delist) == FALSE ~ dt_delist,
+#     TRUE ~ ymd(NA))) %>%
+#   mutate(dt_censor = if_else(is.na(dt_delist) == TRUE & is.na(dt_tx) == TRUE & is.na(dt_death) == TRUE & is.na(dt_censor) == TRUE, admin_censor, dt_censor))
+# 
+# medurgcandidates[sapply(medurgcandidates, is.infinite)] <- NA
+# 
+# medurgcandidates <- medurgcandidates %>%
+#   mutate(finaldate = case_when(
+#     !is.na(dt_tx) ~ dt_tx,
+#     !is.na(dt_death) & delist_to_death <= 180 ~ dt_death,
+#     TRUE ~ dt_censor)) %>%
+#   mutate(t = CANHX_END_DT - CANHX_BEGIN_DT,
+#          t = ifelse(t == 0, 0.001, t),
+#          total_t = sum(t),
+#          death_flag = ifelse(CANHX_END_DT >= dt_death, 1, 0),
+#          death_flag = ifelse(is.na(death_flag), 0, death_flag))
+# min(medurgcandidates$t)
+# medurgcandidates %>% filter(t < 0) %>% select(CANHX_BEGIN_DT, CANHX_END_DT)
+# # Create vector of 30d intervals
+# intervals <- c(1:(floor(max(medurgcandidates$t)/30))*30)
+# 
+# # Split into month intervals using survSplit
+# medurgtimeseries <- survSplit(Surv(t, death_flag) ~., data = medurgcandidates, cut = intervals, episode = "month") %>% group_by(PERS_ID) %>%
+#   mutate(new_month = row_number(),
+#          new_tstart = (new_month * 30) - 30,
+#          new_t = new_tstart + 30,
+#          new_t = ifelse(new_t > total_t, total_t, new_t)) %>%
+#   filter(new_tstart < total_t)
+# 
+# 
+# 
+# medurgtimeseries <- medurgtimeseries %>%
+#   # Observations after transplant are given tx_flag = 1
+#   mutate(tx_flag = if_else(new_t >= dt_tx-dt_list, 1, 0)) %>%
+#   # Observations after death are given death_flag = 1
+#   mutate(death_flag = if_else(new_t >= dt_death-dt_list, 1, 0)) %>%
+#   # t_dialysis: if dialysis start date is after listing date, t_dialysis for prior intervals is 0. If dialysis started before listing, t_dialysis for interval is difference between dialysis date and listing date + beginning t of interval
+#   mutate(month_start = dt_list + new_tstart) %>%
+#   mutate(t_dialysis = ifelse((is.na(dt_dialysis)==FALSE & dt_dialysis <= month_start), (month_start - dt_dialysis), 0)) %>%
+#   replace_na(tx_flag, 0) %>%
+#   replace_na(t_dialysis, 0) %>%
+#   # diabetes flag
+#   mutate(diabetes = ifelse((CAN_DIAB_TY %in% c(2, 3, 4)), 1, 0)) %>%
+#   # dialysis_flag updates when person starts dialysis
+#   mutate(dialysis_flag = ifelse(t_dialysis>0, 1, 0)) %>%
+#   # flag for preemptive listing (before dialysis starts)
+#   mutate(preemptive = ifelse(t_dialysis <= 0, 1, 0)) %>%
+#   # flag for starting dialysis in the last 6mo 
+#   mutate(dialysis_startlast6mo = if_else((month_start-dt_dialysis >= 0 & month_start-dt_dialysis<180), 1, 0)) %>%
+#   mutate(dialysis_startlast6mo = if_else(is.na(dialysis_startlast6mo), 0, dialysis_startlast6mo)) %>%
+#   # update age
+#   mutate(age_months = CAN_AGE_IN_MONTHS_AT_LISTING + (new_month - 1)) %>%
+#   mutate(sex = ifelse(CAN_GENDER == "M", 0, 1),
+#          hgt = CAN_HGT_CM,
+#          wgt = CAN_WGT_KG,
+#          bmi = CAN_BMI) %>%
+#   # rename PERS_ID_waitperiod to PERS_key 
+#   select(PERS_ID, PX_ID, dt_list, month_start, new_month, new_tstart, tstop = new_t, age_months, diabetes, dt_dialysis,
+#          dialysis_flag, preemptive, dialysis_startlast6mo, t_dialysis, dt_tx, tx_flag, dt_death,
+#          death_flag, CANHX_STAT_CD, MULTI_ORGAN, MULTI_ORGAN_LISTING_DT, sex, hgt, wgt, bmi, CAN_FUNCTN_STAT, PREV_TX, split,
+#          CAN_RACE, CAN_ABO, CAN_DGN, CAN_PRIMARY_PAY, CAN_TOT_ALBUMIN, CAN_PERIPH_VASC, DON_TY, CAN_LISTING_CTR_CD) %>%
+#   group_by(PERS_ID) %>%
+#   arrange(PERS_ID, new_month) %>%
+#   # Create variable for death in next 6mo
+#   mutate(death_next6mo = lead(death_flag, 6)) %>%
+#   arrange(PERS_ID, new_month) %>%
+#   fill(death_next6mo, .direction = "down") %>%
+#   replace_na(death_flag, 0) %>%
+#   replace_na(death_next6mo, 0) %>%
+#   # Calculate t_dialysis in yrs
+#   mutate(t_dialysis_yrs = floor(t_dialysis/365)) %>%
+#   # age in months
+#   mutate(age_yrs = floor(age_months/12)) 
+# 
+# medurgtimeseries <- medurgtimeseries %>% rename(month = new_month, tstart = new_tstart)
+# gc()
+```  
+
+
+
+```{r survsplit non-medically urgent}
+
+candidatelist <- candidatelist %>% ungroup() %>% select(-c("CANHX_STAT_CD", "PERS_RELIST", "PERS_RETX", "REC_AGE_IN_MONTHS_AT_TX", "REC_HOSP_90_DAYS", "REGISTRATION_PERIOD", "PRIOR_ORGAN_TRANSPLANT_DT")) %>% group_by(PX_ID)
+
+
+candidatelist <- candidatelist %>%
+  mutate(dt_dialysis = CAN_DIAL_DT) %>%
+  mutate(dt_list = CAN_LISTING_DT) %>%
+  mutate(dt_delist = CAN_REM_DT) %>%
+  mutate(dt_deterioration = ifelse(CAN_REM_CD == 13, CAN_REM_DT, NA)) %>%
+  mutate(dt_tx = REC_TX_DT) %>%
+  mutate(dt_death = min(PERS_SSA_DEATH_DT, PERS_OPTN_DEATH_DT, CAN_DEATH_DT, na.rm = TRUE)) %>%
+  mutate(list_to_deter = case_when(
+    is.na(dt_tx) == TRUE ~ as.numeric(difftime(dt_deterioration, dt_list, units = "days")),
+    TRUE ~ NA)) %>%
+  mutate(delist_to_death = case_when(
+    is.na(dt_tx) == TRUE & is.na(dt_deterioration) & !is.na(dt_death) ~ as.numeric(difftime(dt_death, dt_delist, units = "days")),
+    TRUE ~ NA)) %>%
+  mutate(list_to_tx = case_when(
+    !is.na(dt_tx) ~ as.numeric(difftime(dt_tx, dt_list, units = "days")),
+    TRUE ~ NA)) %>%
+# mutate(delist_to_death = ifelse(is.na(dt_tx) == TRUE, dt_death - dt_delist, NA)) %>%
+  mutate(dt_censor = case_when(
+    delist_to_death > 180 ~ as.Date(dt_delist + 180),
+    is.na(dt_tx) == TRUE & is.na(dt_death) == TRUE & is.na(dt_delist) == FALSE ~ dt_delist,
+    TRUE ~ ymd(NA))) %>%
+  mutate(dt_censor = if_else(is.na(dt_delist) == TRUE & is.na(dt_tx) == TRUE & is.na(dt_death) == TRUE & is.na(dt_censor) == TRUE, admin_censor, dt_censor))
+
+candidatelist[sapply(candidatelist, is.infinite)] <- NA
+
+candidatelist1 <- candidatelist %>%
+  mutate(finaldate = case_when(
+    !is.na(dt_tx) ~ dt_tx,
+    !is.na(dt_death) & delist_to_death <= 180 ~ dt_death,
+    !is.na(dt_delist) & CAN_REM_CD == 13 ~ dt_delist,
+    TRUE ~ dt_censor)) %>%
+  mutate(t = finaldate - dt_list,
+         t = ifelse(t == 0, 0.001, t),
+         death_det_flag = ifelse(finaldate >= dt_deterioration, 1, 0),
+         death_det_flag = ifelse(death_det_flag == 0 & finaldate >= dt_death, 1, death_det_flag),
+         death_det_flag = ifelse(is.na(death_det_flag), 0, death_det_flag))
+
+candidatelist1 <- candidatelist1 %>% filter(t > 0)
+
+# Create vector of 30d intervals
+intervals1 <- c(1:(floor(max(candidatelist1$t)/30))*30)
+
+# Split into month intervals using survSplit
+timeseries <- survSplit(Surv(t, death_det_flag) ~ ., data = candidatelist1, cut = intervals1, episode = "month")
+
+timeseries <- timeseries %>%
+  # Observations after transplant are given tx_flag = 1
+  mutate(tx_flag = if_else(t >= as.numeric(difftime(dt_tx, dt_list, units = "days")), 1, 0)) %>%
+  # Observations after death are given death_flag = 1
+  mutate(death_det_flag = if_else(t >= as.numeric(difftime(dt_deterioration, dt_list, units = "days")) | t >= as.numeric(difftime(dt_death, dt_list, units = "days")), 1, 0)) %>%
+  # t_dialysis: if dialysis start date is after listing date, t_dialysis for prior intervals is 0. If dialysis started before listing, t_dialysis for interval is difference between dialysis date and listing date + beginning t of interval
+  mutate(month_start = dt_list + tstart) %>%
+  mutate(t_dialysis = ifelse((is.na(dt_dialysis) == FALSE & dt_dialysis <= month_start), (month_start - dt_dialysis), 0)) %>%
+  replace_na(tx_flag, 0) %>%
+  replace_na(t_dialysis, 0) %>%
+  # diabetes flag
+  mutate(diabetes = ifelse((CAN_DIAB_TY %in% c(2, 3, 4)), 1, 0)) %>%
+  # dialysis_flag updates when person starts dialysis
+  mutate(dialysis_flag = ifelse(t_dialysis > 0, 1, 0)) %>%
+  # flag for preemptive listing (before dialysis starts)
+  mutate(preemptive = ifelse(t_dialysis <= 0, 1, 0)) %>%
+  # flag for starting dialysis in the last 6mo 
+  mutate(dialysis_startlast6mo = if_else((month_start-dt_dialysis >= 0 & month_start-dt_dialysis < 180), 1, 0)) %>%
+  mutate(dialysis_startlast6mo = if_else(is.na(dialysis_startlast6mo), 0, dialysis_startlast6mo)) %>%
+  # update age
+  mutate(age_months = CAN_AGE_IN_MONTHS_AT_LISTING + (month-1)) %>%
+  mutate(sex = ifelse(CAN_GENDER == "M", 0, 1),
+         bmi = CAN_BMI) %>%
+  # rename PERS_ID_waitperiod to PERS_key 
+  select(PERS_ID, PX_ID, dt_list, month_start, month, tstart, tstop = t, age_months, diabetes, dt_dialysis,
+         dialysis_flag, preemptive, dialysis_startlast6mo, t_dialysis, dt_tx, tx_flag, dt_death,
+         death_det_flag, MULTI_ORGAN, MULTI_ORGAN_LISTING_DT, sex, bmi, CAN_FUNCTN_STAT, PREV_TX, split,
+         CAN_RACE_SRTR, CAN_ETHNICITY_SRTR, CAN_ABO, CAN_DGN, CAN_PRIMARY_PAY, DON_TY, CAN_LISTING_CTR_CD) %>%
+  group_by(PERS_ID) %>%
+  arrange(PERS_ID, month) %>%
+  # Create variable for death in next 6mo
+  mutate(death_det_next6mo = lead(death_det_flag, 6)) %>%
+  arrange(PERS_ID, month) %>%
+  fill(death_det_next6mo, .direction = "down") %>%
+  replace_na(death_det_flag, 0) %>%
+  replace_na(death_det_next6mo, 0) %>%
+  # Calculate t_dialysis in yrs
+  mutate(t_dialysis_yrs = floor(t_dialysis / 365)) %>%
+  # age in months
+  mutate(age_yrs = floor(age_months / 12))
+
+
+#Below we combine both the medurgtimeseries and nonmedurgtimeseries to get our finalized timeseries. 
+
+finaltimeseries <- timeseries %>% ungroup() %>% group_by(PERS_ID) %>% arrange(PERS_ID, month_start) %>%
+  mutate(death_det_flag = ifelse(is.na(death_det_flag), 0, death_det_flag),
+         tx_flag = ifelse(is.na(tx_flag), 0, tx_flag),
+         death_det_next6mo = ifelse(is.na(death_det_next6mo), 0, death_det_next6mo))
+
+
+
+```
+
+```{r}
+save(finaltimeseries, file = "finaltimeseries_2.RData")
+
+```
+
+
+

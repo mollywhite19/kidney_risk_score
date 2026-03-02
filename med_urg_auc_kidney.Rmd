@@ -1,0 +1,1416 @@
+---
+title: "auc"
+output: html_document
+date: "2024-03-22"
+---
+
+# Set up and load libraries
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+rm(list=ls())
+library(dplyr)
+library(pROC)
+library(rms)
+library(lmtest)
+library(kableExtra)
+library(tidyverse)
+library(dplyr)
+library(haven)
+library(tidyr)
+library(purrr)
+library(riskRegression)
+library(survival)
+library(conflicted)
+library(gtsummary)
+library(MASS)
+library(DiagrammeR)
+library(stringr)
+library(ggplot2)
+setwd("C:/Users/mwhite10/Downloads")
+gc()
+conflict_prefer("filter", "dplyr")
+conflict_prefer("select", "dplyr")
+stathist_kipa <- read_sas("C:/Users/mwhite10/Downloads/pubsaf2506/stathist_kipa.sas7bdat") %>% zap_formats() %>% zap_labels()
+
+```
+
+#Load data
+```{r}
+load("C:/Users/mwhite10/Downloads/finaltimeseries_2.RData")
+cand_kipa = read_sas("C:/users/mwhite10/Downloads/pubsaf2506/cand_kipa.sas7bdat")
+gc()
+
+#add listing age back in
+finaltimeseries = finaltimeseries %>% mutate(
+  listing_age = case_when(
+    month == 1 ~ age_yrs,
+    TRUE ~ NA
+  )
+) %>% group_by(PX_ID) %>%
+  fill(listing_age, .direction = "down")
+
+#train testing split
+finaltimeseries = finaltimeseries %>%
+  mutate(train_test = case_when(
+    month_start >= "2016-05-01" & month_start <= "2022-04-30" ~ "train",
+    month_start > "2022-04-30" & month_start <= "2024-05-31" ~ "test",
+    TRUE ~ NA
+  ))
+
+
+train_data = finaltimeseries %>% filter(train_test == "train")
+test_data = finaltimeseries %>% filter(train_test == "test")
+
+#censor training data at end of period to avoid overlap with testing data
+train_data <- train_data %>%
+  mutate(
+    death_det_next6mo = ifelse(death_det_next6mo == 1 & dt_death > "2022-04-30", 0, death_det_next6mo)
+  )
+
+train_data %>% group_by(PX_ID)
+test_data %>% group_by(PX_ID)
+
+finaltimeseries
+
+```
+#Table 1
+```{r}
+# reduce to one obs per patient per dataset
+candidates = finaltimeseries %>% 
+  filter(train_test %in% c("train", "test")) %>%
+  group_by(PX_ID, train_test) %>%
+  slice(1) %>%
+  ungroup()
+
+# select relevant variables
+candidates = candidates %>% 
+  left_join(select(cand_kipa, PX_ID, CAN_RACE_SRTR, CAN_ETHNICITY_SRTR, CAN_DIAL_DT, CAN_LISTING_DT))
+
+candidates = candidates %>%
+  mutate(race = case_when(
+    CAN_RACE_SRTR == "WHITE" ~ "White",
+    CAN_RACE_SRTR == "BLACK" ~ "Black",
+    CAN_RACE_SRTR == "ASIAN" ~ "Asian",
+    TRUE ~ "Other"
+  ))
+candidates %>% group_by(PX_ID)
+candidates = candidates %>% 
+  mutate(diagnosis = case_when(
+      CAN_DGN == 3040 | CAN_DGN == 3034 ~ "Hypertension",
+      CAN_DGN == 3018 ~ "Lupus Nephritis",
+      (CAN_DGN >= 3069 & CAN_DGN <= 3071) | CAN_DGN == 3038 | CAN_DGN == 3039 | CAN_DGN == 3011 | CAN_DGN == 3012 ~ "Diabetes",
+      CAN_DGN == 3008 ~ "Polycystic Kidney Disease",
+      CAN_DGN == 3006 ~ "Focal Segmental Glomerular Sclerosis",
+      CAN_DGN == 3044 | (CAN_DGN >= 3046 & CAN_DGN <= 3049) | CAN_DGN == 3063 | CAN_DGN == 3073 ~ "Drug-Induced Nephropathy",
+      TRUE ~ "Other"))
+
+
+
+candidates = candidates %>%
+  mutate(
+    dial_time_at_list = case_when(
+      !is.na(CAN_DIAL_DT) & CAN_DIAL_DT < CAN_LISTING_DT ~ as.numeric(CAN_LISTING_DT - CAN_DIAL_DT),
+      TRUE ~ 0))
+candidates$train_test <- factor(candidates$train_test, levels = c("train", "test"))
+
+# train/test split columns
+stratified_tbl = candidates %>%
+  select(train_test, listing_age, sex, race, CAN_ETHNICITY_SRTR, diagnosis, dial_time_at_list, diabetes, PREV_TX) %>%
+  tbl_summary(by = train_test)
+
+#reduce candidates to one per cohort
+candidates_reduced = candidates %>%
+  group_by(PX_ID) %>%
+  slice(1) %>%
+  ungroup()
+  
+#overall column
+overall_tbl1 = candidates_reduced %>%
+  select(listing_age, sex, race, CAN_ETHNICITY_SRTR, diagnosis, dial_time_at_list, diabetes, PREV_TX) %>%
+  tbl_summary() 
+
+#merge
+tbl_final <- tbl_merge(
+  tbls = list(overall_tbl1, stratified_tbl)
+)
+
+gt_tbl <- as_gt(tbl_final)
+gt::gtsave(gt_tbl, "table1_kcrs.html", inline_css = TRUE)
+tbl_final
+
+```
+
+
+# Identify "Medically Urgent" candidates
+```{r}
+
+cand_list1 <- candidates %>% left_join(stathist_kipa, by = "PX_ID") 
+
+
+train_candlist = cand_list1 %>% 
+  ungroup() %>%
+  filter(CANHX_BEGIN_DT >= as.Date("2016-05-01") & CANHX_BEGIN_DT <= as.Date("2022-04-30"))
+
+test_candlist = cand_list1 %>% 
+  ungroup() %>%
+  filter(CANHX_BEGIN_DT >= as.Date("2022-05-01") & CANHX_BEGIN_DT <= as.Date("2024-05-31"))
+
+# how many medically urgent candidates in training set
+train_candlist %>% 
+  group_by(PX_ID) %>% 
+  arrange(PX_ID, CANHX_BEGIN_DT)  %>%
+  mutate(CANHX_STAT_CD = case_when(
+    CANHX_STAT_CD == 4020 | CANHX_STAT_CD == 4050 | CANHX_STAT_CD == 4060 ~ 1,
+    TRUE ~ 0)) %>% 
+  mutate(
+    MEDICALLYURGENT = case_when(
+      any(CANHX_STAT_CD == 1) ~ 1,
+      TRUE ~ 0)) %>%
+  filter(MEDICALLYURGENT == 1) %>%
+  distinct(PX_ID)
+
+# how many medically urgent candidates in the testing set
+test_candlist %>% 
+  group_by(PX_ID) %>% 
+  arrange(PX_ID, CANHX_BEGIN_DT)  %>%
+  mutate(CANHX_STAT_CD = case_when(
+    CANHX_STAT_CD == 4020 | CANHX_STAT_CD == 4050 | CANHX_STAT_CD == 4060 ~ 1,
+    TRUE ~ 0)) %>% 
+  mutate(
+    MEDICALLYURGENT = case_when(
+      any(CANHX_STAT_CD == 1) ~ 1,
+      TRUE ~ 0)) %>%
+  filter(MEDICALLYURGENT == 1) %>%
+  distinct(PX_ID)
+
+# how many medically urgent candidates overall
+overall_candlist = cand_list1 %>% 
+  ungroup() %>%
+  filter(CANHX_BEGIN_DT >= as.Date("2016-05-01") & CANHX_BEGIN_DT <= as.Date("2024-05-31"))
+
+overall_candlist %>% 
+  group_by(PX_ID) %>% 
+  arrange(PX_ID, CANHX_BEGIN_DT)  %>%
+  mutate(CANHX_STAT_CD = case_when(
+    CANHX_STAT_CD == 4020 | CANHX_STAT_CD == 4050 | CANHX_STAT_CD == 4060 ~ 1,
+    TRUE ~ 0)) %>% 
+  mutate(
+    MEDICALLYURGENT = case_when(
+      any(CANHX_STAT_CD == 1) ~ 1,
+      TRUE ~ 0)) %>%
+  filter(MEDICALLYURGENT == 1) %>%
+  distinct(PX_ID)
+```
+
+#Construct remaining variables for the models
+```{r}
+mean_age <- train_data %>%
+  dplyr::select(PERS_ID, month, listing_age) %>%
+  filter(month==1)
+
+mean_age <- mean(mean_age$listing_age)
+
+train_data <- train_data %>%
+  mutate(log_dialysis_yrs = log(t_dialysis_yrs+1)) %>%
+  mutate(age_mean_ctr = listing_age - mean_age)
+
+# Much of this is copied from the MUK Table 1 code
+
+train_data <- train_data %>%
+  ungroup() %>%
+  mutate(
+    agegroup = case_when(
+      age_yrs < 65 ~ "18-64 Years",
+      age_yrs >= 65 ~ "65 Years or Older"),
+    agegroup = factor(agegroup, levels = c("18-64 Years", "65 Years or Older")),
+    sex = ifelse(sex == 0, "Male", "Female"),
+    sex = factor(sex, levels = c("Male", "Female")),
+    functional_status = case_when(
+      CAN_FUNCTN_STAT > 2079 ~ "Good",
+      CAN_FUNCTN_STAT > 2049 & CAN_FUNCTN_STAT < 2071 ~ "Moderate",
+      CAN_FUNCTN_STAT > 2000 & CAN_FUNCTN_STAT < 2041 ~ "Poor",
+      TRUE ~ "Unknown"),
+    functional_status = ifelse(is.na(functional_status), "Unknown", functional_status),
+    functional_status = factor(functional_status, levels = c("Good", "Moderate", "Poor", "Unknown")),
+    diagnosis = case_when(
+      CAN_DGN == 3040 | CAN_DGN == 3034 ~ "Hypertension",
+      CAN_DGN == 3018 ~ "Lupus Nephritis",
+      (CAN_DGN >= 3069 & CAN_DGN <= 3071) | CAN_DGN == 3038 | CAN_DGN == 3039 | CAN_DGN == 3011 | CAN_DGN == 3012 ~ "Diabetes",
+      CAN_DGN == 3008 ~ "Polycystic Kidney Disease",
+      CAN_DGN == 3006 ~ "Focal Segmental Glomerular Sclerosis",
+      CAN_DGN == 3044 | (CAN_DGN >= 3046 & CAN_DGN <= 3049) | CAN_DGN == 3063 | CAN_DGN == 3073 ~ "Drug-Induced Nephropathy",
+      TRUE ~ "Other"),
+    diagnosis = factor(diagnosis, levels = c("Diabetes", 
+                                             "Hypertension", 
+                                             "Lupus Nephritis", 
+                                             "Drug-Induced Nephropathy", 
+                                             "Focal Segmental Glomerular Sclerosis",
+                                             "Polycystic Kidney Disease", 
+                                             "Other")),
+    bmi = bmi,
+    bmigroup = case_when(
+      bmi >= 13 & bmi <= 20 ~ "\u226420",
+      bmi > 20 & bmi <= 25 ~ ">20-25",
+      bmi > 25 & bmi <= 30 ~ ">25-30",
+      bmi > 30 & bmi <= 35 ~ ">30-35",
+      bmi > 35 ~ ">35",
+      TRUE ~ "Unknown"),
+    bmigroup = factor(bmigroup, levels = c("\u226420", ">20-25", ">25-30", ">30-35", ">35", "Unknown")))
+
+rm(finaltimeseries)
+
+train_data$diagnosis = relevel(train_data$diagnosis, ref = "Hypertension")
+train_data = train_data %>%
+  mutate(
+    age_ints = age_months/12
+  )
+
+test_data = test_data %>%
+  mutate(
+    age_ints = age_months/12
+  )
+```
+
+```{r}
+
+train_data = train_data %>%
+  left_join(dplyr::select(cand_kipa, PX_ID, CAN_REM_DT, CAN_REM_CD))
+
+
+train_data = train_data %>%
+  mutate(
+    dt_deterioration = case_when(
+      !is.na(CAN_REM_DT) & CAN_REM_CD == 13 ~ CAN_REM_DT,
+      TRUE ~ NA
+    )
+  ) %>%
+  mutate(
+    dt_death_det = pmin(dt_death, dt_deterioration, na.rm = T),
+    death_det_flag = ifelse(as.numeric(dt_death_det - month_start) < 30,1, 0)
+  ) %>%
+  group_by(PX_ID) %>%
+  mutate(
+    death_det_next6mo = ifelse(as.numeric(dt_death_det - month_start) < 180, 1, 0)) 
+
+
+train_data = train_data %>%
+  filter(month_start < CAN_REM_DT | is.na(CAN_REM_DT))
+
+train_data = train_data %>%
+  mutate(
+    death_det_next6mo = ifelse(is.na(death_det_next6mo), 0, death_det_next6mo),
+    diabetes = ifelse(diagnosis == "Diabetes", 1, diabetes)
+  )
+
+
+train_data %>% filter(month_start == as.Date("2016-05-01"))
+```
+
+
+
+
+```{r}
+# are the variables of interest independently associated with outcome
+diab = glm(death_det_next6mo ~ diabetes, data = train_data, family = "binomial")
+summary(diab)
+dial = glm(death_det_next6mo ~ t_dialysis_yrs, data = train_data, family = "binomial")
+summary(dial)
+prev_tx = glm(death_det_next6mo ~ PREV_TX, data = train_data, family = "binomial")
+summary(prev_tx)
+diagnosis = glm(death_det_next6mo ~ diagnosis, data = train_data, family = "binomial")
+summary(diagnosis)
+age = glm(death_det_next6mo ~ age_ints, data = train_data, family = "binomial")
+summary(age)
+```
+
+
+```{r}
+# remove all data except training data to free up compute space
+rm(list = setdiff(ls(), "train_data"))
+# forward selection by AIC
+mod_select_ordered = function(fit, consider_vars) {
+  # track which variables are in spline form
+  has_age_spline = FALSE
+  has_dial_spline = FALSE
+  
+  # consider each variable one at a time
+  for (i in seq_along(consider_vars)) {
+    var_name = names(consider_vars)[i]
+    var_formula = consider_vars[[i]]
+    
+    gc()
+    print(paste("Testing variable:", var_name))
+    
+    # update spline status from current model
+    current_formula = as.character(formula(fit))[3]
+    has_age_spline = grepl("rcs\\(age_ints", current_formula)
+    has_dial_spline = grepl("rcs\\(t_dialysis_yrs", current_formula)
+    
+    # Skip incompatible interactions
+    skip = FALSE
+    if (has_age_spline && var_name %in% c("diab_age_linear", "age_dial_spl", "both_linear")) {
+      print("Skipping linear age interaction (age is splined)")
+      skip = TRUE
+    }
+    if (!has_age_spline && var_name %in% c("diab_age_spl", "both_dial_age")) {
+      print("Skipping spline age interaction (age is linear)")
+      skip = TRUE
+    }
+    if (has_dial_spline && var_name %in% c("diab_dial_linear", "dial_age_spl")) {
+      print("Skipping linear dialysis interaction (dialysis is splined)")
+      skip = TRUE
+    }
+    if (!has_dial_spline && grepl("dial_spl", var_name) && var_name != "dial_spl") {
+      print("Skipping spline dialysis interaction (dialysis is linear)")
+      skip = TRUE
+    }
+    
+    if (skip) next
+    
+    # try adding this variable
+    fit_test = tryCatch({
+      stats::update(fit, as.formula(paste0(". ~ .", var_formula)))
+    }, error = function(e) {
+      print(paste("Error updating model:", e$message))
+      return(NULL)
+    })
+    
+    if (is.null(fit_test)) next
+    
+    # check if AIC improves by at least 3
+    AIC_current = AIC(fit)
+    AIC_test = AIC(fit_test)
+    
+    print(paste("Current AIC:", round(AIC_current, 2)))
+    print(paste("Test AIC:", round(AIC_test, 2)))
+    print(paste("Improvement:", round(AIC_current - AIC_test, 2)))
+    
+    if (AIC_current - AIC_test >= 3) {
+      print(paste("*** SELECTED:", var_name, "***"))
+      fit = fit_test
+    } else {
+      print(paste("Not selected (improvement < 3)"))
+    }
+    print("---")
+  }
+  
+  print("Final model:")
+  print(formula(fit))
+  print(paste("Final AIC:", AIC(fit)))
+  return(list(formula = formula(fit), model = fit))
+}
+
+# base model
+mortality_model_base <- glm(death_det_next6mo ~ diabetes + PREV_TX + diagnosis +
+                              age_ints + t_dialysis_yrs,
+                            data = train_data, family = "binomial")
+
+
+mort_mod_select = mod_select_ordered(mortality_model_base, list(
+  # put splines first
+  age_spl = "-age_ints+rcs(age_ints, 4)",
+  dial_spl = "-t_dialysis_yrs+rcs(t_dialysis_yrs, 4)",
+  
+  # other interactions
+  diab_diag = "+diabetes:diagnosis",
+  prevtx_diab = "+PREV_TX:diabetes",
+  
+  # conditional interactions
+  diab_age_linear = "+diabetes:age_ints",
+  diab_age_spl = "+diabetes:rcs(age_ints, 4)",
+  diab_dial_linear = "+diabetes:t_dialysis_yrs",
+  diab_dial_spl = "+diabetes:rcs(t_dialysis_yrs, 4)",
+  age_dial_spl = "+age_ints:rcs(t_dialysis_yrs, 4)",
+  dial_age_spl = "+t_dialysis_yrs:rcs(age_ints,4)",
+  both_dial_age = "+rcs(t_dialysis_yrs,4):rcs(age_ints,4)",
+  both_linear = "+t_dialysis_yrs:age_ints"
+))
+```
+
+
+```{r}
+# save final model
+test_model = mort_mod_select$model
+saveRDS(test_model, "final_model.rds")
+
+test_model = glm(death_det_next6mo ~ diabetes + PREV_TX + diagnosis + rcs(age_ints, 
+    4) + rcs(t_dialysis_yrs, 4) + diabetes:diagnosis + diabetes:PREV_TX + 
+    diabetes:rcs(age_ints, 4) + diabetes:rcs(t_dialysis_yrs, 
+    4) + rcs(age_ints, 4):rcs(t_dialysis_yrs, 4), data = train_data, family = "binomial")
+
+readRDS("final_model.rds")
+```
+
+```{r}
+# AIC_summary_df <- function(model_list){
+#   df <- matrix(ncol = 3, nrow = length(model_list))
+#   df <- as.data.frame(df)
+#   colnames(df) <- c("Model", "Formula", "AIC")
+#   for (i in c(1:length(model_list))) {
+#     df[i,] <- c(names(model_list)[[i]],
+#                 as.character(model_list[[i]]$formula),
+#                 summary(model_list[[i]])$aic)
+#   }
+#   return(df)
+# }
+# 
+# # # Linear dialysis time
+# # 
+# # # Model w/o age
+# 
+# mod1 <- glm(death_det_next6mo ~ t_dialysis_yrs + diabetes + PREV_TX, data = train_data, family = "binomial")
+# 
+# mod2 <- glm(death_det_next6mo ~ t_dialysis_yrs + diabetes + PREV_TX + age_ints, data = train_data, family = "binomial")
+# 
+# mod16 <- glm(death_det_next6mo ~ t_dialysis_yrs + diabetes + PREV_TX + age_ints + diagnosis, data = train_data, family = "binomial")
+# # saveRDS(strip_glm(no_age_linear), file = "no_age_linear.rds")
+# #
+# # w_age_linear <- glm(death_next6mo ~ t_dialysis_yrs*diabetes + CAN_PREV_TX*diabetes + age_ints*t_dialysis_yrs, data = train_data, family = "binomial")
+# #
+# # summary(w_age_linear)
+# #
+# # saveRDS(strip_glm(w_age_linear), file = "w_age_linear.rds")
+# 
+# # Log dialysis time
+# mod3 <- glm(death_det_next6mo ~ log_dialysis_yrs + PREV_TX + diabetes, data = train_data, family = "binomial")
+# 
+# mod4 <- glm(death_det_next6mo ~ log_dialysis_yrs + PREV_TX + diabetes + age_ints, data = train_data, family = "binomial")
+# 
+# mod8 <- glm(death_det_next6mo ~ log_dialysis_yrs*age_ints + PREV_TX + diabetes, data = train_data, family = "binomial")
+# 
+# mod10 <- glm(death_det_next6mo ~ log_dialysis_yrs*age_ints +  PREV_TX*diabetes, data = train_data, family = "binomial")
+# 
+# # RCS
+# mod5 <- glm(death_det_next6mo ~ rcs(t_dialysis_yrs) + PREV_TX + diabetes, data = train_data, family = "binomial")
+# 
+# mod6 <- glm(death_det_next6mo ~ rcs(t_dialysis_yrs) + PREV_TX + diabetes + age_ints, data = train_data, family = "binomial")
+# 
+# mod7 <- glm(death_det_next6mo ~ rcs(t_dialysis_yrs)*age_ints + PREV_TX + diabetes, data = train_data, family = "binomial")
+# 
+# mod9 <- glm(death_det_next6mo ~ rcs(t_dialysis_yrs)*age_ints + PREV_TX*diabetes, data = train_data, family = "binomial")
+# 
+# mod11 <- glm(death_det_next6mo ~ rcs(t_dialysis_yrs)*age_ints + PREV_TX*diabetes + rcs(t_dialysis_yrs)*diabetes, data = train_data, family = "binomial")
+# 
+# mod12 <- glm(death_det_next6mo ~ rcs(t_dialysis_yrs)*age_ints + PREV_TX*diabetes + rcs(t_dialysis_yrs)*diabetes + age_ints*diabetes, data = train_data, family = "binomial")
+# 
+# mod13 <- glm(death_det_next6mo ~ rcs(t_dialysis_yrs)*age_ints + PREV_TX + rcs(t_dialysis_yrs)*diabetes + age_ints*diabetes, data = train_data, family = "binomial")
+# 
+# mod14 <- glm(death_det_next6mo ~ rcs(t_dialysis_yrs)*age_ints + PREV_TX + rcs(t_dialysis_yrs)*diabetes + age_ints*diabetes + diagnosis, data = train_data, family = "binomial")
+# 
+# mod15 <- glm(death_det_next6mo ~ rcs(t_dialysis_yrs)*age_ints + PREV_TX + rcs(t_dialysis_yrs)*diabetes + age_ints*diabetes + diagnosis*diabetes, data = train_data, family = "binomial")
+# 
+# mod15$coefficients
+# 
+# AIC(mod1, mod2, mod3, mod4, mod5, mod6, mod7, mod8, mod9, mod10, mod11, mod12, mod13, mod14, mod15, mod16)
+# 
+# saveRDS(mod15, file = "mod15.rds")
+# gc()
+# rm(mod15)
+# mod15 = readRDS("mod15.rds")
+
+```
+```{r}
+mod15
+```
+
+```{r}
+w_age_rcs <- mod15
+
+
+coefs <- coef(mod15)
+
+se <- sqrt(diag(vcov(mod15)))
+
+# Compute Wald confidence intervals
+ci_low <- coefs - 1.96 * se
+ci_high <- coefs + 1.96 * se
+
+or_table <- data.frame(
+  term = names(coefs),
+  coefs = coefs,
+  conf.low = ci_low,
+  conf.high = ci_high
+) %>%
+  filter(term != "(Intercept)") %>%
+  mutate(term = factor(term, levels = rev(term)))
+
+or_table
+train_data %>% count(diagnosis)
+```
+
+
+```{r}
+
+
+model_patient =  data.frame(
+  t_dialysis_yrs = c(0,seq(1,5, 2)), 
+  age_ints = 55,
+  PREV_TX = 0,
+  diabetes = 0,
+  diagnosis = "Other"
+)
+
+model_patient
+
+predict(mod15, model_patient)
+
+diab_table = or_table |> filter(!(str_detect(term, '^rcs')))
+
+non_diab_table = diab_table %>% filter(!str_detect(term, 'diabetes'))
+
+predict(mod15, model_patient)
+
+risks <- predict(mod15, newdata=model_patient, se.fit = TRUE)
+dial_hazards <- as.data.frame(risks)
+dial_hazards$variable = rbind('No dial', '1 year dial', '3 years dial', '5 years dial')
+risk0 = dial_hazards$fit[1]
+dial_hazards
+risks
+
+?predict
+
+dial_hazards <- dial_hazards %>% mutate(coefs = fit-risk0) %>% mutate(lower_CI = coefs - (1.96*se.fit)) %>% mutate(upper_CI = coefs + (1.96*se.fit)) 
+dial_coefplot <- select(dial_hazards, c("coefs", "lower_CI", "upper_CI", "variable"))[2:4,]
+
+no_diab_plot = dial_coefplot %>%
+  mutate(term = variable, 
+         coefs = coefs,
+         conf.low = lower_CI,
+         conf.high = upper_CI) %>%
+  select(term, coefs, conf.low, conf.high)
+
+non_diab_final = non_diab_table %>% 
+  rbind(no_diab_plot) %>%
+  mutate(estimate = exp(coefs),
+         conf.low = exp(conf.low),
+         conf.high = exp(conf.high))
+
+non_diab_final
+
+```
+
+```{r}
+mod15$coefficients
+```
+
+
+
+```{r}
+# Compute ORs & Wald CIs vs the first row of newdata
+or_vs_first_drop_terms <- function(fit, newdata, 
+                                   drop_terms = c("diabetes:diagnosisDiabetes"),
+                                   vcov_mat = NULL, conf = 0.95) {
+  stopifnot(nrow(newdata) >= 2)
+
+  # 1) Build design using the model's terms/contrasts
+  TT <- delete.response(terms(fit))
+  X  <- model.matrix(TT, newdata, contrasts.arg = fit$contrasts)
+
+  # 2) Align by names (only columns present in BOTH coef and X; keep order of coef)
+  beta_all <- coef(fit)
+  if (is.null(vcov_mat)) vcov_mat <- vcov(fit)
+  common <- intersect(names(beta_all), colnames(X))
+  beta   <- beta_all[common]
+  V      <- vcov_mat[common, common, drop = FALSE]
+  X      <- X[, common, drop = FALSE]
+
+  # 3) Identify terms to drop: explicit aliased term + any NA coefs
+  drop <- union(drop_terms, names(beta)[is.na(beta)])
+  drop <- intersect(drop, names(beta))  # only those that actually exist
+
+  if (length(drop)) {
+    keep <- !(names(beta) %in% drop)
+    beta <- beta[keep]
+    V    <- V[keep, keep, drop = FALSE]
+    X    <- X[, keep, drop = FALSE]
+  }
+
+  # 4) Contrasts: each row vs the first row
+  x0 <- X[1, , drop = FALSE]
+  Ls <- sweep(X[-1, , drop = FALSE], 2, x0)
+
+  # 5) Log-ORs and Wald CIs
+  logOR <- as.numeric(Ls %*% beta)
+  vars  <- rowSums((Ls %*% V) * Ls)
+  se    <- sqrt(pmax(vars, 0))
+  z     <- qnorm(0.5 + conf/2)
+
+  data.frame(
+    row  = 2:nrow(newdata),
+    OR   = exp(logOR),
+    LCL  = exp(logOR - z * se),
+    UCL  = exp(logOR + z * se),
+    conf = conf
+  )
+}
+
+
+## --- Usage with your objects ---------------------------------------------
+
+# Assuming your fitted model is named mod15 (glm with binomial link and rcs())
+# and diagnosis levels are matched as you showed:
+model_patient <- data.frame(
+  t_dialysis_yrs = c(0, 1, 3, 5),
+  age_ints   = 55,
+  PREV_TX        = 0,
+  diabetes       = 0,
+  diagnosis = factor("Other", levels = levels(model.frame(mod15)$diagnosis))
+)
+
+no_diab_plot = or_vs_first_drop_terms(mod15, model_patient) %>%
+  mutate(term = case_when(
+    row == 2 ~ "1 year of dialysis [v. 0]",
+    row == 3 ~ "3 years of dialysis [v. 0]",
+    row == 4 ~ "5 years of dialysis [v. 0]"
+  ),
+  estimate = OR,
+  conf.low = LCL,
+  conf.high = UCL) %>%
+  select(term, estimate, conf.low, conf.high)
+
+diab_table = or_table |> filter(!(str_detect(term, '^rcs')))
+non_diab_table = diab_table %>% filter(!str_detect(term, 'diabetes'))
+
+non_diab_table = non_diab_table %>%
+  mutate(estimate = exp(coefs),
+         conf.low = exp(conf.low),
+         conf.high = exp(conf.high)) %>%
+  select(term, estimate, conf.low, conf.high)
+
+non_diab_final = non_diab_table %>% 
+  rbind(no_diab_plot)
+
+non_diab_final
+
+no_diab_plot
+```
+```{r}
+non_diab_final$term = c("Age", "Previous Transplant", "Diabetes [v. hypertension]", "Lupus Nephritis [v. hypertension]", "Drug-Induced Nephropathy [v. hypertension]", "Focal Segmental Glomerular Sclerosis [v. hypertension]", "Polycystic Kidney Disease [v. hypertension]", "Other [v. hypertension]", "1 year of dialysis [v. 0]", "3 years of dialysis [v. 0]", "5 years of dialysis [v. 0]")
+
+
+non_diab_final$term <- factor(non_diab_final$term, levels = rev(unique(non_diab_final$term)))
+
+non_diab_final = non_diab_final %>%
+  filter(term != "Diabetes [v. hypertension]")
+
+ggplot(non_diab_final, aes(x = estimate, y = term)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "gray50") +  # null line at OR=1
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.2, color = "black") +
+  geom_point(size = 2, shape = 16, color = "black") +
+  scale_x_log10(  # log scale is standard for odds ratios
+    breaks = c(0.25, 0.5, 1, 2, 4),
+    labels = c("0.25", "0.5", "1", "2", "4")
+  ) +
+  labs(
+    x = "Odds Ratio (log scale)",
+    y = NULL,
+    title = "Forest Plot of Odds Ratios"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    axis.text.y = element_text(size = 12),
+    plot.title = element_text(hjust = 0.5)
+  )
+
+
+
+```
+```{r}
+mod15$coefficients
+```
+
+```{r}
+diabetic_effects <- function(fit,
+                             diag_var = "diagnosis",
+                             age_var  = "age_mean_ctr",
+                             age_unit = 1,          # change in age_var for the OR (e.g., 1 or 10 units)
+                             conf     = 0.95,
+                             vcov_mat = NULL,
+                             drop_terms = c("diabetes:diagnosisDiabetes",
+                                            "diagnosisDiabetes:diabetes")) {
+
+  # --- grab coefs and V ---
+  beta_all <- coef(fit)
+  V_all    <- if (is.null(vcov_mat)) vcov(fit) else vcov_mat
+  cn_all   <- names(beta_all)
+
+  # --- drop ONLY the problematic aliased terms + any explicit NA coefs ---
+  drop_terms <- unique(c(drop_terms, names(beta_all)[is.na(beta_all)]))
+  drop_terms <- intersect(drop_terms, cn_all)
+  keep <- !(cn_all %in% drop_terms)
+
+  beta <- beta_all[keep]
+  V    <- V_all[keep, keep, drop = FALSE]
+  cn   <- names(beta)
+
+  z <- qnorm(0.5 + conf/2)
+
+  # helper: linear combo -> OR + CI (uses *filtered* beta/V)
+  lincombo_to_or <- function(idx, weight = 1) {
+    L <- rep(0, length(beta)); L[idx] <- weight
+    est <- as.numeric(sum(L * beta))                    # log-OR
+    se  <- sqrt(as.numeric(t(L) %*% V %*% L))
+    c(log_est = est, SE = se,
+      estimate = exp(est),
+      conf.low = exp(est - z*se),
+      conf.high= exp(est + z*se))
+  }
+
+  out_rows <- list()
+
+  ## A) Age effect among diabetics: beta_age + beta_age:diabetes
+  if (!is.null(age_var) && age_var %in% cn) {
+    age_main_idx <- match(age_var, cn)
+    # interaction can be either order (may have been dropped if aliased)
+    age_int_idx <- {
+      i1 <- match(paste0(age_var, ":diabetes"), cn)
+      if (is.na(i1)) match(paste0("diabetes:", age_var), cn) else i1
+    }
+
+    idx <- c(age_main_idx, age_int_idx)
+    idx <- idx[!is.na(idx)]
+
+    res_age <- lincombo_to_or(idx, weight = age_unit)
+    out_rows[["Age effect (diabetics)"]] <- data.frame(
+      term = sprintf("%s (per %s unit%s, diabetics)", age_var, age_unit, ifelse(age_unit==1,"","s")),
+      estimate = res_age["estimate"],
+      conf.low = res_age["conf.low"],
+      conf.high= res_age["conf.high"],
+      log_est  = res_age["log_est"],
+      SE       = res_age["SE"],
+      row.names = NULL,
+      check.names = FALSE
+    )
+  }
+
+  ## B) Diagnosis levels among diabetics: beta_diag[L] + beta_diabetes:diag[L]
+  if (!is.null(diag_var)) {
+    # main-effect coefficients for diagnosis (treatment coding -> one per non-ref level)
+    main_diag <- grep(paste0("^", diag_var), cn, value = TRUE)
+
+    for (m in main_diag) {
+      # interaction name may be in either order; may have been dropped if aliased
+      int_idx <- {
+        i1 <- match(paste0("diabetes:", m), cn)
+        if (is.na(i1)) match(paste0(m, ":diabetes"), cn) else i1
+      }
+
+      idx <- c(match(m, cn), int_idx)
+      idx <- idx[!is.na(idx)]
+
+      res <- lincombo_to_or(idx)
+      label <- sub(paste0("^", diag_var), paste0(diag_var, " "), m)
+      out_rows[[label]] <- data.frame(
+        term     = paste0(label, " (vs ref, hypertension)"),
+        estimate = res["estimate"],
+        conf.low = res["conf.low"],
+        conf.high= res["conf.high"],
+        log_est  = res["log_est"],
+        SE       = res["SE"],
+        row.names = NULL,
+        check.names = FALSE
+      )
+    }
+  }
+
+  out <- do.call(rbind, out_rows)
+  rownames(out) <- NULL
+  out
+}
+
+
+# fit <- glm(y ~ age_mean_ctr*diabetes + diagnosis*diabetes + ..., family = binomial(), data = dat)
+
+# Model-based SEs
+tbl_diab <- diabetic_effects(mod15, diag_var = "diagnosis", age_var = "age_ints", age_unit = 1)
+tbl_diab
+
+# Or with robust/clustered SEs:
+# library(sandwich)
+# Vrob <- sandwich::vcovCL(fit, cluster = dat$center_id)
+# tbl_diab <- diabetic_effects(fit, vcov_mat = Vrob)
+
+# Quick forest plot
+library(ggplot2)
+tbl_diab$term <- factor(tbl_diab$term, levels = rev(tbl_diab$term))
+ggplot(tbl_diab, aes(x = estimate, y = term)) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.18) +
+  geom_point(size = 2) +
+  scale_x_log10() +
+  labs(x = "Odds Ratio (diabetic patients)", y = NULL, title = "Effects among diabetics") +
+  theme_minimal()
+
+tbl_diab = tbl_diab %>%
+  select(term, estimate, conf.low, conf.high)
+diab_table = diab_table %>%
+  filter(term %in% c("PREV_TX", "diabetes"))
+```
+
+
+```{r}
+model_patient <- data.frame(
+  t_dialysis_yrs = c(0, 1, 3, 5),
+  age_ints   = 55,
+  PREV_TX        = 0,
+  diabetes       = 1,
+  diagnosis = factor("Other", levels = levels(model.frame(mod15)$diagnosis))
+)
+
+diab_plot = or_vs_first_drop_terms(mod15, model_patient) %>%
+  mutate(term = case_when(
+    row == 2 ~ "1 year of dialysis [v. 0]",
+    row == 3 ~ "3 years of dialysis [v. 0]",
+    row == 4 ~ "5 years of dialysis [v. 0]"
+  ),
+  estimate = OR,
+  conf.low = LCL,
+  conf.high = UCL) %>%
+  select(term, estimate, conf.low, conf.high)
+
+diab_table
+diab_table = diab_table %>%
+  mutate(estimate = exp(coefs),
+         conf.low = exp(conf.low),
+         conf.high = exp(conf.high)) %>%
+  select(term, estimate, conf.low, conf.high)
+
+diab_final = diab_table %>% 
+  rbind(diab_plot) %>%
+  rbind(tbl_diab)
+
+diab_final$term
+
+diab_final$term = c("Previous Transplant", "Diabetes", "1 year of dialysis [v. 0]", "3 years of dialysis [v. 0]", "5 years of dialysis [v. 0]", "Age", "Diabetes [v. hypertension]", "Lupus Nephritis [v. hypertension]", "Drug-Induced Nephropathy [v. hypertension]", "Focal Segmental Glomerular Sclerosis [v. hypertension]", "Polycystic Kidney Disease [v. hypertension]", "Other [v. hypertension]")
+
+diab_final = diab_final %>%
+  mutate(diabetes = 1)
+non_diab_final = non_diab_final %>%
+  mutate(diabetes = 0)
+
+final_forest_data = diab_final %>%
+  rbind(non_diab_final)
+
+final_forest_data
+
+diab_final
+```
+```{r}
+ggplot(final_forest_data, aes(x = estimate, y = term, color = as.factor(diabetes))) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "gray50") +  # null line at OR=1
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.2) +
+  geom_point(size = 2, shape = 16) +
+  scale_x_log10(  # log scale is standard for odds ratios
+    breaks = c(0.25, 0.5, 1, 2, 4),
+    labels = c("0.25", "0.5", "1", "2", "4")
+  ) +
+  labs(
+    x = "Odds Ratio (log scale)",
+    y = NULL,
+    title = "Forest Plot of Odds Ratios"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    axis.text.y = element_text(size = 12),
+    plot.title = element_text(hjust = 0.5)
+  )
+
+```
+```{r}
+stack <- 0.28  # vertical spacing between the stacked rows within a term
+
+plot_df <- final_forest_data %>%
+  mutate(
+    term_f = factor(term, levels = rev(unique(term))),        # control order
+    diab_f = factor(diabetes, levels = c(0,1), labels = c("No","Yes")),
+    y_base = as.numeric(term_f),
+    # offset: non-diabetic below, diabetic above (adjust 'stack' to taste)
+    y      = y_base + (as.numeric(diab_f) - 1.5) * stack
+  )
+
+ggplot(plot_df, aes(x = estimate, y = y, color = diab_f)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "gray50") +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.18) +
+  geom_point(size = 2) +
+  scale_x_log10(
+    breaks = c(0.25, 0.5, 1, 2, 4),
+    labels = c("0.25", "0.5", "1", "2", "4")
+  ) +
+  # one tick per term; stacked rows share the same tick label
+  scale_y_continuous(
+    breaks = seq_along(levels(plot_df$term_f)),
+    labels = levels(plot_df$term_f),
+    expand = expansion(mult = c(0.02, 0.02))
+  ) +
+  labs(
+    x = "Odds Ratio (log scale)",
+    y = NULL,
+    color = "Diabetes",
+    title = "Forest Plot of Odds Ratios"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    axis.text.y = element_text(size = 12),
+    plot.title = element_text(hjust = 0.5)
+  )
+
+ggsave("forest_kcrs.png", width = 12, height = 7)
+
+train_data %>% filter(diabetes == 0 & diagnosis == "Diabetes") %>%
+  select(CAN_DGN)
+plot_df
+
+cand_kipa %>% filter(PX_ID == 1176053) %>% select(CAN_DIAB, CAN_DIAB_TY, CAN_DGN)
+```
+```{r}
+mod15$coefficients
+```
+
+
+
+
+```{r}
+train_candidates = train_data %>%
+  slice(1)
+
+train_candidates %>%
+  ungroup() %>%
+  summarise(median_age = median(age_yrs))
+```
+
+
+#Add waiting time, waiting rank based on medical urgency and waiting time
+```{r}
+#what is can tie breaker date
+train_data <- train_data %>%
+  mutate(
+    wait_time_date = pmin(dt_list, dt_dialysis, na.rm = T)
+  )
+
+
+train_data = train_data %>% mutate(
+  waiting_time = case_when(
+    month_start > wait_time_date ~ as.numeric(difftime(month_start, wait_time_date, units = 'days')),
+    TRUE ~ 0
+  )
+)
+
+
+
+```
+
+
+
+
+
+
+
+
+
+
+#Construct remaining variables for the models
+```{r}
+
+test_data <- test_data %>%
+  mutate(log_dialysis_yrs = log(t_dialysis_yrs+1)) 
+
+# Much of this is copied from the MUK Table 1 code
+
+test_data <- test_data %>%
+  ungroup() %>%
+  mutate(
+    agegroup = case_when(
+      age_yrs < 65 ~ "18-64 Years",
+      age_yrs >= 65 ~ "65 Years or Older"),
+    agegroup = factor(agegroup, levels = c("18-64 Years", "65 Years or Older")),
+    sex = ifelse(sex == 0, "Male", "Female"),
+    sex = factor(sex, levels = c("Male", "Female")),
+    functional_status = case_when(
+      CAN_FUNCTN_STAT > 2079 ~ "Good",
+      CAN_FUNCTN_STAT > 2049 & CAN_FUNCTN_STAT < 2071 ~ "Moderate",
+      CAN_FUNCTN_STAT > 2000 & CAN_FUNCTN_STAT < 2041 ~ "Poor",
+      TRUE ~ "Unknown"),
+    functional_status = ifelse(is.na(functional_status), "Unknown", functional_status),
+    functional_status = factor(functional_status, levels = c("Good", "Moderate", "Poor", "Unknown")),
+    diagnosis = case_when(
+      CAN_DGN == 3040 | CAN_DGN == 3034 ~ "Hypertension",
+      CAN_DGN == 3018 ~ "Lupus Nephritis",
+      (CAN_DGN >= 3069 & CAN_DGN <= 3071) | CAN_DGN == 3038 | CAN_DGN == 3039 | CAN_DGN == 3011 | CAN_DGN == 3012 ~ "Diabetes",
+      CAN_DGN == 3008 ~ "Polycystic Kidney Disease",
+      CAN_DGN == 3006 ~ "Focal Segmental Glomerular Sclerosis",
+      CAN_DGN == 3044 | (CAN_DGN >= 3046 & CAN_DGN <= 3049) | CAN_DGN == 3063 | CAN_DGN == 3073 ~ "Drug-Induced Nephropathy",
+      TRUE ~ "Other"),
+    diagnosis = factor(diagnosis, levels = c("Diabetes", 
+                                             "Hypertension", 
+                                             "Lupus Nephritis", 
+                                             "Drug-Induced Nephropathy", 
+                                             "Focal Segmental Glomerular Sclerosis",
+                                             "Polycystic Kidney Disease", 
+                                             "Other")),
+    bmi = bmi,
+    bmigroup = case_when(
+      bmi >= 13 & bmi <= 20 ~ "\u226420",
+      bmi > 20 & bmi <= 25 ~ ">20-25",
+      bmi > 25 & bmi <= 30 ~ ">25-30",
+      bmi > 30 & bmi <= 35 ~ ">30-35",
+      bmi > 35 ~ ">35",
+      TRUE ~ "Unknown"),
+    bmigroup = factor(bmigroup, levels = c("\u226420", ">20-25", ">25-30", ">30-35", ">35", "Unknown")))
+
+test_data = test_data %>%
+  left_join(dplyr::select(cand_kipa, PX_ID, CAN_REM_DT, CAN_REM_CD))
+
+
+test_data = test_data  %>%
+  mutate(
+    dt_deterioration = case_when(
+      !is.na(CAN_REM_DT) & CAN_REM_CD == 13 ~ CAN_REM_DT,
+      TRUE ~ NA
+    )
+  ) %>%
+  mutate(
+    dt_death_det = pmin(dt_death, dt_deterioration, na.rm = T),
+    death_det_flag = ifelse(as.numeric(dt_death_det - month_start) < 30,1, 0)
+  ) %>%
+  group_by(PX_ID) %>%
+  mutate(
+    death_det_next6mo = ifelse(as.numeric(dt_death_det - month_start) < 180, 1, 0)) 
+
+test_data = test_data  %>%
+  filter(month_start < CAN_REM_DT | is.na(CAN_REM_DT))
+
+test_data = test_data %>%
+  mutate(
+    death_det_next6mo = ifelse(is.na(death_det_next6mo), 0, death_det_next6mo),
+    diabetes = ifelse(diagnosis == "Diabetes", 1, diabetes)
+  )
+
+
+test_data <- test_data %>%
+  mutate(
+    wait_time_date = pmin(dt_list, dt_dialysis, na.rm = T)
+  )
+
+test_data = test_data %>% mutate(
+  waiting_time = case_when(
+    month_start > wait_time_date ~ as.numeric(difftime(month_start, wait_time_date, units = 'days')),
+    TRUE ~ 0
+  )
+)
+
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+```{r}
+save(test_data, file = "med_urg_test_data.RData")
+```
+
+
+
+
+
+# Strobe diagram
+```{r}
+
+
+g = grViz("
+digraph strobe_diagram {
+  graph [rankdir = TB, fontsize = 12, splines = polyline]
+
+  # Default node style
+  node [shape = rectangle, fontname = Helvetica, width = 3, style = filled, fillcolor = white, color = black]
+
+  # Nodes
+  n1 [label = 'Adult Kidney Transplant\\nRegistrations in SRTR Database, 2016-2024\\n(N = 427,546)']
+  mid [label = '', shape = point, width = 0, height = 0]     # branch midpoint
+  n2 [label = 'Kidney Transplant Candidates\\nin Final Cohort\\n(N = 367,854)']
+  excl [label = 'Exclusions:\\n• Simultaneous Registrations at Other Listing Centers\\n(N = 59,692)', width = 3]
+
+  train [label = 'Training Set (N = 288,287)\\n\\n• Received Kidney Transplant (N = 126,062)\\n    ° DDKT (N = 91,774)\\n    ° LDKT (N = 33,580)\\n\\n• Pre-Transplant Deaths + Deteriorations (N = 56,211)', penwidth = 2]
+  
+  test [label = 'Testing Set (N = 165,962)\\n\\n• Received Kidney Transplant (N = 69,618)\\n    ° DDKT (N = 49,450)\\n    ° LDKT (N = 14,708)\\n\\n• Pre-Transplant Deaths + Deteriorations (N = 20,859)', penwidth = 2]
+
+  # Edges
+  edge [color = black]
+  n1 -> mid [arrowhead=none]          # vertical line continues without an arrowhead
+  mid -> n2                           # arrowhead only at the bottom
+  mid -> excl [constraint=false, dir=forward]  # horizontal arrow to exclusions
+
+  n2 -> train []
+  n2 -> test []
+
+  # Keep excl aligned horizontally with the branch
+  {rank = same; mid; excl}
+}
+")
+library(DiagrammeRsvg)  # export_svg()
+library(rsvg) 
+svg_txt <- export_svg(g)                 # returns a length-1 SVG string
+rsvg_png(charToRaw(svg_txt),            # convert to raw bytes
+         file = "strobe_diagram.png",
+         width = 1400, height = 900)
+
+```
+
+
+# Continuous model sensitivity analysis
+```{r}
+# what variables are in final model?
+test_model
+```
+
+
+```{r}
+# construct continuous time dataset
+train_data_cont = train_data %>%
+  filter(tstart == 0)
+
+
+train_data_cont = train_data_cont %>%
+  ungroup() %>%
+  mutate(dt_removal = case_when(
+    !is.na(CAN_REM_DT) & is.na(dt_death_det) & is.na(dt_tx) ~ CAN_REM_DT,
+    TRUE ~ NA
+  ))
+
+
+train_data_cont = train_data_cont %>% 
+  group_by(PX_ID) %>%
+  select(PX_ID, dt_list, dt_dialysis, dt_death_det, dt_tx, dt_removal, PREV_TX, diabetes, age_ints, diagnosis) %>%
+  arrange(PX_ID, dt_list) %>%
+  slice(1)
+
+train_data_cont = train_data_cont %>%
+  ungroup() %>%
+  mutate(dt_end = pmin(dt_death_det, dt_tx, dt_removal, na.rm = T)) %>%
+  mutate(dt_end = case_when(
+    is.na(dt_end) ~ as.Date("2022-04-30"),
+    dt_end >= as.Date("2022-04-30") ~ as.Date("2022-04-30"),
+    TRUE ~ dt_end
+  ))
+
+# if they start dialysis after listing, they will have two observations
+# otherwise just one
+train_dial = train_data_cont %>% filter(dt_dialysis > dt_list & dt_dialysis <= as.Date("2022-04-30") & dt_dialysis < dt_end)
+train_single = train_data_cont %>% filter(is.na(dt_dialysis) | dt_dialysis <= dt_list | dt_dialysis > as.Date("2022-04-30") | dt_dialysis >= dt_end)
+
+
+# duplicate rows for those who start dialysis post listing
+train_dial_dup = train_dial %>% 
+  group_by(PX_ID) %>%
+  slice(rep(1:n(), each = 2)) %>%
+  mutate(tstart = case_when(
+    row_number() == 1 ~ 0,
+    row_number() == 2 ~ as.numeric(dt_dialysis - dt_list)
+  ),
+  tstop = case_when(
+    row_number() == 1 ~ as.numeric(dt_dialysis - dt_list),
+    row_number() == 2 ~ as.numeric(dt_end - dt_list)
+  ),
+  outcome = case_when(
+    row_number() == 1 ~ 0,
+    is.na(dt_tx) & dt_death_det == dt_end ~ 1,
+    TRUE ~ 0
+  )) %>%
+  mutate(
+    dial_time = ifelse(row_number() == 2, 1, 0),
+    age_ints = case_when(
+      row_number() == 1 ~ age_ints,
+      row_number() == 2 ~ age_ints + tstart/365
+    )
+  ) %>%
+  select(PX_ID, tstart, tstop, PREV_TX, age_ints, diagnosis, diabetes, dial_time, outcome) %>%
+  ungroup()
+
+train_single = train_single %>%
+  ungroup()  %>%
+  mutate(
+    dial_time = case_when(
+      dt_dialysis < dt_list ~ as.numeric(dt_list - dt_dialysis),
+      dt_dialysis == dt_list ~ 1,
+      TRUE ~ NA
+    ),
+    tstart = 0,
+    tstop = as.numeric(dt_end - dt_list),
+    outcome = case_when(
+    is.na(dt_tx) & dt_death_det == dt_end ~ 1,
+    TRUE ~ 0
+  )
+  ) %>%
+  select(PX_ID, tstart, tstop, PREV_TX, age_ints, diagnosis, diabetes, dial_time, outcome) 
+
+```
+
+```{r}
+# combine rows
+train_cont_final = rbind(train_dial_dup, train_single) %>%
+  arrange(PX_ID, tstart) %>%
+  mutate(t_dialysis_yrs = dial_time/365)
+
+# train cox model with same covariates and final discrete model
+cox_model = coxph(Surv(tstart,tstop,outcome) ~ diabetes + diagnosis + PREV_TX + rcs(t_dialysis_yrs,4) + rcs(age_ints,4) + rcs(t_dialysis_yrs,4)*rcs(age_ints,4) + diabetes: diagnosis + diabetes:rcs(t_dialysis_yrs,4) + diabetes:rcs(age_ints,4) + diabetes:PREV_TX, data = train_cont_final)
+
+```
+
+
+# Forest plot for continuous time analysis to compare effect sizes to final discrete model
+```{r}
+
+
+diag_levels <- levels(train_data$diagnosis)
+
+# ── Helper ────────────────────────────────────────────────────────────────────
+rcs_rows <- function(model, grid, ref_row, label_col) {
+  r   <- predict(model, newdata = grid, se.fit = TRUE, type = "lp")  # linear predictor for Cox
+  ref <- r$fit[ref_row]
+  data.frame(
+    term      = grid[[label_col]],
+    coefs     = r$fit - ref,
+    conf.low  = (r$fit - 1.96 * r$se.fit) - ref,
+    conf.high = (r$fit + 1.96 * r$se.fit) - ref
+  )[-ref_row, ]
+}
+
+# ── Base patient grids ────────────────────────────────────────────────────────
+make_grids <- function(diabetes_val) {
+  
+  prevtx <- data.frame(
+    t_dialysis_yrs = 0,
+    age_ints       = 55,
+    PREV_TX        = c(0, 1),
+    diabetes       = diabetes_val,
+    diagnosis      = factor("Hypertension", levels = diag_levels),
+    label          = c("No prev. TX", "Prev. transplant")
+  )
+  
+  diag_levels_panel <- if (diabetes_val == 0) diag_levels[diag_levels != "Diabetes"] else diag_levels
+  
+  diag <- data.frame(
+    t_dialysis_yrs = 0,
+    age_ints       = 55,
+    PREV_TX        = 0,
+    diabetes       = diabetes_val,
+    diagnosis      = factor(diag_levels_panel, levels = diag_levels),
+    label          = paste0(diag_levels_panel, " [v. Hypertension]")
+  )
+  
+  dial <- data.frame(
+    t_dialysis_yrs = c(0, 1, 3, 5),
+    age_ints       = 55,
+    PREV_TX        = 0,
+    diabetes       = diabetes_val,
+    diagnosis      = factor("Hypertension", levels = diag_levels),
+    label          = c("Dial 0 yr", "Dial 1 yr [v. 0]", "Dial 3 yr [v. 0]", "Dial 5 yr [v. 0]")
+  )
+  
+  age <- data.frame(
+    t_dialysis_yrs = 0,
+    age_ints       = c(40, 55, 65, 75),
+    PREV_TX        = 0,
+    diabetes       = diabetes_val,
+    diagnosis      = factor("Hypertension", levels = diag_levels),
+    label          = c("Age 40", "Age 55 [v. 40]", "Age 65 [v. 40]", "Age 75 [v. 40]")
+  )
+  
+  list(prevtx = prevtx, diag = diag, dial = dial, age = age)
+}
+
+grids_nd <- make_grids(0)
+grids_d  <- make_grids(1)
+
+# ── Diabetes row (single point) ───────────────────────────────────────────────
+base_grid <- data.frame(
+  t_dialysis_yrs = 0,
+  age_ints       = 55,
+  PREV_TX        = 0,
+  diabetes       = c(0, 1),
+  diagnosis      = factor("Hypertension", levels = diag_levels),
+  label          = c("No diabetes", "Diabetes")
+)
+
+diabetes_row <- rcs_rows(cox_model, base_grid, ref_row = 1, label_col = "label") %>%
+  mutate(panel = "Diabetes")
+
+# ── Get contrasts ─────────────────────────────────────────────────────────────
+ref_diag_row_nd <- which(diag_levels[diag_levels != "Diabetes"] == "Hypertension")
+ref_diag_row_d  <- which(diag_levels == "Hypertension")
+
+get_all_rows <- function(grids, ref_diag_row) {
+  bind_rows(
+    rcs_rows(cox_model, grids$prevtx, ref_row = 1,            label_col = "label"),
+    rcs_rows(cox_model, grids$diag,   ref_row = ref_diag_row, label_col = "label"),
+    rcs_rows(cox_model, grids$dial,   ref_row = 1,            label_col = "label"),
+    rcs_rows(cox_model, grids$age,    ref_row = 1,            label_col = "label")
+  )
+}
+
+non_diab_final <- get_all_rows(grids_nd, ref_diag_row_nd) %>%
+  mutate(across(c(coefs, conf.low, conf.high), exp), panel = "No Diabetes")
+
+diab_final <- get_all_rows(grids_d, ref_diag_row_d) %>%
+  mutate(across(c(coefs, conf.low, conf.high), exp), panel = "Diabetes")
+
+diabetes_row <- diabetes_row %>%
+  mutate(across(c(coefs, conf.low, conf.high), exp))
+
+# ── Manual term ordering ──────────────────────────────────────────────────────
+term_order <- c(
+  "Diabetes",
+  "Prev. transplant",
+  paste0(diag_levels[diag_levels != "Hypertension"], " [v. Hypertension]"),
+  "Dial 1 yr [v. 0]", "Dial 3 yr [v. 0]", "Dial 5 yr [v. 0]",
+  "Age 55 [v. 40]", "Age 65 [v. 40]", "Age 75 [v. 40]"
+)
+
+plot_data <- bind_rows(non_diab_final, diab_final, diabetes_row) %>%
+  mutate(term = factor(term, levels = rev(term_order)))
+
+# ── Forest plot ───────────────────────────────────────────────────────────────
+ggplot(plot_data, aes(x = coefs, y = term, xmin = conf.low, xmax = conf.high,
+                      colour = panel)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_errorbarh(height = 0.25, linewidth = 0.7,
+                 position = position_dodge(width = 0.5)) +
+  geom_point(size = 2.5,
+             position = position_dodge(width = 0.5)) +
+  scale_x_log10(breaks = c(0.25, 0.5, 1, 2, 4),
+                labels = c("0.25", "0.5", "1", "2", "4")) +
+  scale_colour_manual(values = c("No Diabetes" = "#2166ac",
+                                  "Diabetes"    = "#d6604d")) +
+  labs(
+    x      = "Hazard Ratio (log scale)",
+    y      = NULL,
+    title  = "Effects of Model Coefficients - Continuous Model",
+    colour = "Diabetes status"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    panel.grid.minor = element_blank(),
+    legend.position  = "bottom"
+  )
+
+ggsave("cont_forest_plot.png", width = 10, height = 7)
+```
+

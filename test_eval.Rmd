@@ -1,0 +1,1111 @@
+---
+title: "test_data"
+output: html_document
+date: "2026-01-20"
+---
+
+```{r setup, include=FALSE}
+rm(list = ls())
+library(haven)
+library(dplyr)
+library(readr)
+knitr::opts_chunk$set(echo = TRUE)
+load("C:/Users/mwhite10/Documents/med_urg_kidney/med_urg_test_data.RData")
+gc()
+
+conflict_prefer("filter", "dplyr")
+conflict_prefer("select", "dplyr")
+```
+
+```{r}
+# test_data = test_data %>% mutate(
+#   time_to_death_det = as.numeric(case_when(
+#     !is.na(dt_death_det) ~ dt_death_det - month_start,
+#     TRUE ~ NA
+#   )),
+#   time_to_removal = as.numeric(case_when(
+#     !is.na(CAN_REM_DT) & !(CAN_REM_CD %in% c(4,8,13)) ~ CAN_REM_DT - month_start,
+#     TRUE ~ NA
+#   )),
+#   time_to_transplant = as.numeric(case_when(
+#     !is.na(dt_tx) ~ dt_tx - month_start,
+#     TRUE ~ NA
+#   ))
+# ) 
+# 
+# test_data = test_data %>% 
+#   mutate(
+#     time = pmin(time_to_transplant, time_to_removal, time_to_death_det, 180, na.rm = T)
+#   )
+
+```
+```{r}
+test_data = test_data %>% 
+  ungroup() %>%
+  mutate(end_dt = pmin(dt_death_det, CAN_REM_DT, na.rm = T))
+```
+
+```{r}
+first_int = test_data %>% 
+  filter(month_start <= "2022-07-01" & month_start > "2022-06-01" & (end_dt > "2022-07-01" | is.na(end_dt)) & ((tstop - tstart + month_start) > "2022-07-01")) %>% 
+  mutate(int = 1) 
+
+second_int = test_data %>% 
+  filter(month_start <= "2022-10-01" & month_start > "2022-09-01" & (end_dt > "2022-10-01" | is.na(end_dt)) & ((tstop - tstart + month_start) > "2022-10-01")) %>% 
+  mutate(int = 2)  
+
+third_int = test_data %>% 
+  filter(month_start <= "2023-01-01" & month_start > "2022-12-01" & (end_dt > "2023-01-01" | is.na(end_dt)) & ((tstop - tstart + month_start) > "2023-01-01")) %>% 
+  mutate(int = 3) 
+
+fourth_int = test_data %>% 
+  filter(month_start <= "2023-04-01" & month_start > "2023-03-01" & (end_dt > "2023-04-01" | is.na(end_dt)) & ((tstop - tstart + month_start) > "2023-04-01")) %>% 
+  mutate(int = 4) 
+
+fifth_int = test_data %>% 
+  filter(month_start <= "2023-07-01" & month_start > "2023-06-01" & (end_dt > "2023-07-01" | is.na(end_dt)) & ((tstop - tstart + month_start) > "2023-07-01")) %>% 
+  mutate(int = 5) 
+
+sixth_int = test_data %>% 
+  filter(month_start <= "2023-10-01" & month_start > "2023-09-01" & (end_dt > "2023-10-01" | is.na(end_dt)) & ((tstop - tstart + month_start) > "2023-10-01")) %>% 
+  mutate(int = 6) 
+
+seventh_int = test_data %>% 
+  filter(month_start <= "2024-01-01" & month_start > "2023-12-01" & (end_dt > "2024-01-01" | is.na(end_dt)) & ((tstop - tstart + month_start) > "2024-01-01")) %>% 
+  mutate(int = 7)  
+
+eighth_int = test_data %>% 
+  filter(month_start <= "2024-04-01" & month_start > "2024-03-01" & (end_dt >= "2024-04-01" | is.na(end_dt)) & ((tstop - tstart + month_start) > "2024-04-01")) %>% 
+  mutate(int = 8) 
+
+first_int %>%
+  mutate(time_to_death_det = as.numeric(case_when(
+    !is.na(dt_death_det) ~ dt_death_det - as.Date("2022-07-01"),
+    TRUE ~ NA
+  )),
+  time_to_removal = as.numeric(case_when(
+    !is.na(CAN_REM_DT) & !(CAN_REM_CD %in% c(4,8,13)) ~ CAN_REM_DT - as.Date("2022-07-01"),
+    TRUE ~ NA
+  )),
+  time_to_transplant = as.numeric(case_when(
+    !is.na(dt_tx) ~ dt_tx - as.Date("2022-07-01"),
+    TRUE ~ NA
+  ))) %>% 
+  mutate(
+    time = pmin(time_to_transplant, time_to_removal, time_to_death_det, 180, na.rm = T),
+    outcome = case_when(
+      time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+      TRUE ~ 0
+    )
+  )
+```
+
+
+
+```{r}
+# Subset data at certain calendar dates
+# Calculate wait time at specific calendar date
+# first_int = test_data %>% 
+#   filter(month_start <= "2022-07-01" & month_start > "2022-06-01" & ((tstop - tstart + month_start) > "2022-07-01")) %>% 
+#   mutate(int = 1) 
+# 
+# 
+# second_int = test_data %>% 
+#   filter(month_start <= "2022-10-01" & month_start > "2022-09-01" & ((tstop - tstart + month_start) > "2022-10-01")) %>% 
+#   mutate(int = 2)  
+# 
+# third_int = test_data %>% 
+#   filter(month_start <= "2023-01-01" & month_start > "2022-12-01" & ((tstop - tstart + month_start) > "2023-01-01")) %>% 
+#   mutate(int = 3) 
+# 
+# fourth_int = test_data %>% 
+#   filter(month_start <= "2023-04-01" & month_start > "2023-03-01" & ((tstop - tstart + month_start) > "2023-04-01")) %>% 
+#   mutate(int = 4) 
+# 
+# fifth_int = test_data %>% 
+#   filter(month_start <= "2023-07-01" & month_start > "2023-06-01" & ((tstop - tstart + month_start) > "2023-07-01")) %>% 
+#   mutate(int = 5) 
+# 
+# sixth_int = test_data %>% 
+#   filter(month_start <= "2023-10-01" & month_start > "2023-09-01" & ((tstop - tstart + month_start) > "2023-10-01")) %>% 
+#   mutate(int = 6) 
+# 
+# seventh_int = test_data %>% 
+#   filter(month_start <= "2024-01-01" & month_start > "2023-12-01" & ((tstop - tstart + month_start) > "2024-01-01")) %>% 
+#   mutate(int = 7)  
+# 
+# eighth_int = test_data %>% 
+#   filter(month_start <= "2024-04-01" & month_start > "2024-03-01" & ((tstop - tstart + month_start) > "2024-04-01")) %>% 
+#   mutate(int = 8) 
+# max(test_data$month_start)
+# 
+# # Combine into dataset for pooled AUC
+# eight_sets1 = rbind(first_int, second_int, third_int, fourth_int, fifth_int, sixth_int, seventh_int, eighth_int)
+# 
+# min(test_data$month_start)
+# 
+
+
+```
+```{r}
+first_int = first_int %>%
+  mutate(time_to_death_det = as.numeric(case_when(
+    !is.na(dt_death_det) ~ dt_death_det - as.Date("2022-07-01"),
+    TRUE ~ NA
+  )),
+  time_to_removal = as.numeric(case_when(
+    !is.na(CAN_REM_DT) & !(CAN_REM_CD %in% c(4,8,13)) ~ CAN_REM_DT - as.Date("2022-07-01"),
+    TRUE ~ NA
+  )),
+  time_to_transplant = as.numeric(case_when(
+    !is.na(dt_tx) ~ dt_tx - as.Date("2022-07-01"),
+    TRUE ~ NA
+  ))) %>% 
+  mutate(
+    time = pmin(time_to_transplant, time_to_removal, time_to_death_det, 180, na.rm = T),
+    outcome = case_when(
+      time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+      TRUE ~ 0
+    )
+  )
+
+second_int = second_int %>%
+  mutate(time_to_death_det = as.numeric(case_when(
+    !is.na(dt_death_det) ~ dt_death_det - as.Date("2022-10-01"),
+    TRUE ~ NA
+  )),
+  time_to_removal = as.numeric(case_when(
+    !is.na(CAN_REM_DT) & !(CAN_REM_CD %in% c(4,8,13)) ~ CAN_REM_DT - as.Date("2022-10-01"),
+    TRUE ~ NA
+  )),
+  time_to_transplant = as.numeric(case_when(
+    !is.na(dt_tx) ~ dt_tx - as.Date("2022-10-01"),
+    TRUE ~ NA
+  ))) %>% 
+  mutate(
+    time = pmin(time_to_transplant, time_to_removal, time_to_death_det, 180, na.rm = T),
+    outcome = case_when(
+      time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+      TRUE ~ 0
+    )
+  )
+
+third_int = third_int %>%
+  mutate(time_to_death_det = as.numeric(case_when(
+    !is.na(dt_death_det) ~ dt_death_det - as.Date("2023-01-01"),
+    TRUE ~ NA
+  )),
+  time_to_removal = as.numeric(case_when(
+    !is.na(CAN_REM_DT) & !(CAN_REM_CD %in% c(4,8,13)) ~ CAN_REM_DT - as.Date("2023-01-01"),
+    TRUE ~ NA
+  )),
+  time_to_transplant = as.numeric(case_when(
+    !is.na(dt_tx) ~ dt_tx - as.Date("2023-01-01"),
+    TRUE ~ NA
+  ))) %>% 
+  mutate(
+    time = pmin(time_to_transplant, time_to_removal, time_to_death_det, 180, na.rm = T),
+    outcome = case_when(
+      time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+      TRUE ~ 0
+    )
+  )
+
+fourth_int = fourth_int %>%
+  mutate(time_to_death_det = as.numeric(case_when(
+    !is.na(dt_death_det) ~ dt_death_det - as.Date("2023-04-01"),
+    TRUE ~ NA
+  )),
+  time_to_removal = as.numeric(case_when(
+    !is.na(CAN_REM_DT) & !(CAN_REM_CD %in% c(4,8,13)) ~ CAN_REM_DT - as.Date("2023-04-01"),
+    TRUE ~ NA
+  )),
+  time_to_transplant = as.numeric(case_when(
+    !is.na(dt_tx) ~ dt_tx - as.Date("2023-04-01"),
+    TRUE ~ NA
+  ))) %>% 
+  mutate(
+    time = pmin(time_to_transplant, time_to_removal, time_to_death_det, 180, na.rm = T),
+    outcome = case_when(
+      time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+      TRUE ~ 0
+    )
+  )
+
+fifth_int = fifth_int %>%
+  mutate(time_to_death_det = as.numeric(case_when(
+    !is.na(dt_death_det) ~ dt_death_det - as.Date("2023-07-01"),
+    TRUE ~ NA
+  )),
+  time_to_removal = as.numeric(case_when(
+    !is.na(CAN_REM_DT) & !(CAN_REM_CD %in% c(4,8,13)) ~ CAN_REM_DT - as.Date("2023-07-01"),
+    TRUE ~ NA
+  )),
+  time_to_transplant = as.numeric(case_when(
+    !is.na(dt_tx) ~ dt_tx - as.Date("2023-07-01"),
+    TRUE ~ NA
+  ))) %>% 
+  mutate(
+    time = pmin(time_to_transplant, time_to_removal, time_to_death_det, 180, na.rm = T),
+    outcome = case_when(
+      time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+      TRUE ~ 0
+    )
+  )
+
+sixth_int = sixth_int %>%
+  mutate(time_to_death_det = as.numeric(case_when(
+    !is.na(dt_death_det) ~ dt_death_det - as.Date("2023-10-01"),
+    TRUE ~ NA
+  )),
+  time_to_removal = as.numeric(case_when(
+    !is.na(CAN_REM_DT) & !(CAN_REM_CD %in% c(4,8,13)) ~ CAN_REM_DT - as.Date("2023-10-01"),
+    TRUE ~ NA
+  )),
+  time_to_transplant = as.numeric(case_when(
+    !is.na(dt_tx) ~ dt_tx - as.Date("2023-10-01"),
+    TRUE ~ NA
+  ))) %>% 
+  mutate(
+    time = pmin(time_to_transplant, time_to_removal, time_to_death_det, 180, na.rm = T),
+    outcome = case_when(
+      time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+      TRUE ~ 0
+    )
+  )
+
+seventh_int = seventh_int %>%
+  mutate(time_to_death_det = as.numeric(case_when(
+    !is.na(dt_death_det) ~ dt_death_det - as.Date("2024-01-01"),
+    TRUE ~ NA
+  )),
+  time_to_removal = as.numeric(case_when(
+    !is.na(CAN_REM_DT) & !(CAN_REM_CD %in% c(4,8,13)) ~ CAN_REM_DT - as.Date("2024-01-01"),
+    TRUE ~ NA
+  )),
+  time_to_transplant = as.numeric(case_when(
+    !is.na(dt_tx) ~ dt_tx - as.Date("2024-01-01"),
+    TRUE ~ NA
+  ))) %>% 
+  mutate(
+    time = pmin(time_to_transplant, time_to_removal, time_to_death_det, 180, na.rm = T),
+    outcome = case_when(
+      time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+      TRUE ~ 0
+    )
+  )
+
+eighth_int = eighth_int %>%
+  mutate(time_to_death_det = as.numeric(case_when(
+    !is.na(dt_death_det) ~ dt_death_det - as.Date("2024-04-01"),
+    TRUE ~ NA
+  )),
+  time_to_removal = as.numeric(case_when(
+    !is.na(CAN_REM_DT) & !(CAN_REM_CD %in% c(4,8,13)) ~ CAN_REM_DT - as.Date("2024-04-01"),
+    TRUE ~ NA
+  )),
+  time_to_transplant = as.numeric(case_when(
+    !is.na(dt_tx) ~ dt_tx - as.Date("2024-04-01"),
+    TRUE ~ NA
+  ))) %>% 
+  mutate(
+    time = pmin(time_to_transplant, time_to_removal, time_to_death_det, 180, na.rm = T),
+    outcome = case_when(
+      time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+      TRUE ~ 0
+    )
+  )
+```
+
+```{r}
+# Rank patients by status and wait time
+# If status and wait time are the same, set the rank to be equal
+
+first_int = first_int %>% ungroup() %>%
+  mutate(waiting_time = waiting_time + (as.numeric(as.Date("2022-07-01") - month_start)),
+         t_dialysis_yrs = t_dialysis_yrs + (as.numeric(as.Date("2022-07-01") - month_start))/365) %>%
+  arrange(desc(waiting_time)) %>% 
+  mutate(rank = row_number()) %>% 
+  group_by(waiting_time) %>%
+  mutate(rank = first(rank),
+         outcome = case_when(
+               !is.na(time_to_death_det) & time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+               TRUE ~ 0
+             ))
+
+second_int = second_int %>% ungroup() %>% 
+    mutate(waiting_time = waiting_time + (as.numeric(as.Date("2022-10-01") - month_start)),
+         t_dialysis_yrs = t_dialysis_yrs + (as.numeric(as.Date("2022-10-01") - month_start))/365) %>%
+  arrange(desc(waiting_time)) %>% 
+  mutate(rank = row_number()) %>% 
+  group_by(waiting_time) %>%
+  mutate(rank = first(rank),
+         outcome = case_when(
+               !is.na(time_to_death_det) & time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+               TRUE ~ 0
+             ))
+
+third_int = third_int %>% ungroup() %>% 
+    mutate(waiting_time = waiting_time + (as.numeric(as.Date("2023-01-01") - month_start)),
+         t_dialysis_yrs = t_dialysis_yrs + (as.numeric(as.Date("2023-01-01") - month_start))/365) %>%
+  arrange(desc(waiting_time)) %>% 
+  mutate(rank = row_number()) %>% 
+  group_by(waiting_time) %>%
+  mutate(rank = first(rank),
+         outcome = case_when(
+               !is.na(time_to_death_det) & time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+               TRUE ~ 0
+             ))
+
+fourth_int = fourth_int %>% ungroup() %>% 
+  mutate(waiting_time = waiting_time + (as.numeric(as.Date("2023-04-01") - month_start)),
+         t_dialysis_yrs = t_dialysis_yrs + (as.numeric(as.Date("2023-04-01") - month_start))/365) %>%
+  arrange(desc(waiting_time)) %>% 
+  mutate(rank = row_number()) %>% 
+  group_by(waiting_time) %>%
+  mutate(rank = first(rank),
+         outcome = case_when(
+               !is.na(time_to_death_det) & time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+               TRUE ~ 0
+             ))
+
+fifth_int = fifth_int %>% ungroup() %>% 
+  mutate(waiting_time = waiting_time + (as.numeric(as.Date("2023-07-01") - month_start)),
+         t_dialysis_yrs = t_dialysis_yrs + (as.numeric(as.Date("2023-07-01") - month_start))/365) %>%
+  arrange(desc(waiting_time)) %>% 
+  mutate(rank = row_number()) %>% 
+  group_by(waiting_time) %>%
+  mutate(rank = first(rank),
+         outcome = case_when(
+               !is.na(time_to_death_det) & time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+               TRUE ~ 0
+             ))
+
+sixth_int = sixth_int %>% ungroup() %>% 
+    mutate(waiting_time = waiting_time + (as.numeric(as.Date("2023-10-01") - month_start)),
+         t_dialysis_yrs = t_dialysis_yrs + (as.numeric(as.Date("2023-10-01") - month_start))/365) %>%
+  arrange(desc(waiting_time)) %>% 
+  mutate(rank = row_number()) %>% 
+  group_by(waiting_time) %>%
+  mutate(rank = first(rank),
+         outcome = case_when(
+               !is.na(time_to_death_det) & time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+               TRUE ~ 0
+             ))
+
+seventh_int = seventh_int %>% ungroup() %>% 
+    mutate(waiting_time = waiting_time + (as.numeric(as.Date("2024-01-01") - month_start)),
+         t_dialysis_yrs = t_dialysis_yrs + (as.numeric(as.Date("2024-01-01") - month_start))/365) %>%
+  arrange(desc(waiting_time)) %>% 
+  mutate(rank = row_number()) %>% 
+  group_by(waiting_time) %>%
+  mutate(rank = first(rank),
+         outcome = case_when(
+               !is.na(time_to_death_det) & time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+               TRUE ~ 0
+             ))
+
+eighth_int = eighth_int %>% ungroup() %>% 
+  mutate(waiting_time = waiting_time + (as.numeric(as.Date("2024-04-01") - month_start)),
+         t_dialysis_yrs = t_dialysis_yrs + (as.numeric(as.Date("2024-04-01") - month_start))/365) %>%
+  arrange(desc(waiting_time)) %>% 
+  mutate(rank = row_number()) %>% 
+  group_by(waiting_time) %>%
+  mutate(rank = first(rank),
+         outcome = case_when(
+               !is.na(time_to_death_det) & time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+               TRUE ~ 0
+             ))
+```
+
+
+
+```{r}
+#w_age_rcs = readRDS("mod15.rds")
+test_model = readRDS("final_model.rds")
+library(rms)
+
+# Extract 6 week survival probability of our model
+first_int$kcrs_predict = predict(test_model, newdata = first_int, type = "response")
+
+second_int$kcrs_predict = predict(test_model, newdata = second_int, type = "response")
+
+third_int$kcrs_predict = predict(test_model, newdata = third_int, type = "response")
+
+fourth_int$kcrs_predict = predict(test_model, newdata = fourth_int, type = "response")
+
+fifth_int$kcrs_predict = predict(test_model, newdata = fifth_int, type = "response")
+
+sixth_int$kcrs_predict = predict(test_model, newdata = sixth_int, type = "response")
+
+seventh_int$kcrs_predict = predict(test_model, newdata = seventh_int, type = "response")
+
+eighth_int$kcrs_predict = predict(test_model, newdata = eighth_int, type = "response")
+
+eighth_int
+```
+
+
+
+```{r}
+# Flip the predictors to be higher when the candidate is higher risk of death
+first_int = first_int %>% mutate(
+  rank = 1/rank,
+  date = "2022-07-01"
+)
+second_int = second_int %>% mutate(
+  rank = 1/rank,
+  date = "2022-10-01"
+)
+third_int = third_int %>% mutate(
+  rank = 1/rank,
+  date = "2023-01-01"
+)
+fourth_int = fourth_int %>% mutate(
+  rank = 1/rank,
+  date = "2023-04-01"
+)
+fifth_int = fifth_int %>% mutate(
+  rank = 1/rank,
+  date = "2023-07-01"
+)
+sixth_int = sixth_int %>% mutate(
+  rank = 1/rank,
+  date = "2023-10-01"
+)
+seventh_int = seventh_int %>% mutate(
+  rank = 1/rank,
+  date = "2024-01-01"
+)
+eighth_int = eighth_int %>% mutate(
+  rank = 1/rank,
+  date = "2024-04-01"
+)
+
+eight_sets = rbind(first_int, second_int, third_int, fourth_int, fifth_int, sixth_int, seventh_int, eighth_int)
+calendar_predictions_data = eight_sets %>% dplyr::select(date, waiting_time, kcrs_predict, dt_dialysis, month_start, PX_ID, death_det_next6mo, dt_death)
+
+
+calendar_predictions_data
+save(calendar_predictions_data, file = "calendar_prediction_data.rdata")
+eight_sets %>% filter(is.na(outcome))
+
+
+
+first_int
+second_int
+```
+
+# Plot specific AUC values
+```{r}
+library(dplyr)
+library(ggplot2)
+library(purrr)
+library(riskRegression)
+first_int = first_int %>% ungroup()
+second_int = second_int %>% ungroup()
+third_int = third_int %>% ungroup()
+fourth_int = fourth_int %>% ungroup()
+fifth_int = fifth_int %>% ungroup()
+sixth_int = sixth_int %>% ungroup()
+seventh_int = seventh_int %>% ungroup()
+eighth_int = eighth_int %>% ungroup()
+
+# ── Dates corresponding to each dataset ──────────────────────────────────────
+dates <- as.Date(c("2022-07-01", "2022-10-01", "2023-01-01", "2023-04-01",
+                   "2023-07-01", "2023-10-01", "2024-01-01", "2024-04-01"))
+
+datasets <- list(first_int, second_int, third_int, fourth_int,
+                 fifth_int, sixth_int, seventh_int, eighth_int)
+
+# ── Loop over datasets and extract AUC + CI ───────────────────────────────────
+auc_results <- map2_dfr(datasets, dates, function(dat, date) {
+  
+  score_obj <- Score(
+    list("K-CRS" = dat$kcrs_predict, "Waiting Time" = dat$rank),
+    formula     = Hist(time, outcome) ~ t_dialysis_yrs + PREV_TX + age_ints + diabetes + diagnosis,
+    data        = dat %>% mutate(time = ifelse(outcome == 0, time + 0.001, time)),
+    cens.method = "ipcw",
+    cens.model  = "cox",
+    conf.int    = TRUE,
+    times       = 180,
+    metrics     = "auc",
+    conservative = TRUE
+  )
+  
+  # extract AUC table and add date
+  score_obj$AUC$score %>%
+    mutate(date = date)
+})
+
+# ── Plot ──────────────────────────────────────────────────────────────────────
+ggplot(auc_results, aes(x = date, y = AUC, colour = model, fill = model)) +
+  geom_errorbar(aes(ymin = lower, ymax = upper), width = 20) +
+  # swap lower/upper for actual names
+  geom_line(linewidth = 0.5) +
+  geom_point(size = 1.5) +
+  scale_x_date(date_breaks = "3 months", date_labels = "%b %Y",
+               limits = c(as.Date("2022-06-01"), NA)) +   # force axis to start at first date
+  scale_y_continuous(limits = c(0.6, 0.75)) +
+  scale_colour_manual(values = c("K-CRS" = "#d6604d", "Waiting Time" = "#2166ac")) +
+  scale_fill_manual(  values = c("K-CRS" = "#d6604d", "Waiting Time" = "#2166ac")) +
+  labs(
+    x      = NULL,
+    y      = "AUC (95% CI)",
+    title  = "AUC Comparison 2022-2024",
+    colour = "Model",
+    fill   = "Model"
+  ) +
+  theme_bw(base_size = 16) +
+  theme(
+    panel.grid.minor = element_blank(),
+    legend.position  = "bottom",
+    axis.text.x   = element_text(angle = 45, hjust = 1, size = 14),
+    axis.text.y = element_text(size = 14),
+    legend.text = element_text(size = 14)
+  )
+
+ggsave("auc_over_time.png", width = 12, height = 7)
+```
+
+# Spline of effect of dialysis time by diabetes status
+```{r}
+
+# ── 1. Create prediction grid ─────────────────────────────────────────────────
+# vary dialysis time from 0 to 10 years, hold other vars at reference values
+dial_grid <- expand.grid(
+  t_dialysis_yrs = seq(0, 10, by = 0.1),
+  diabetes       = c(0, 1),
+  age_ints       = 55,
+  PREV_TX        = 0,
+  diagnosis      = factor("Hypertension", levels = levels(first_int$diagnosis))
+)
+
+# ── 2. Predict risk for each combination ──────────────────────────────────────
+dial_grid$predicted_risk <- predict(test_model, newdata = dial_grid, type = "response")
+
+# ── 3. Plot ────────────────────────────────────────────────────────────────────
+dial_grid <- dial_grid %>%
+  mutate(diabetes_label = ifelse(diabetes == 1, "Diabetic", "Non-diabetic"),
+         survival = 1 - predicted_risk)
+
+ggplot(dial_grid, aes(x = t_dialysis_yrs, y = survival, colour = diabetes_label)) +
+  geom_line(linewidth = 1.2) +
+  scale_x_continuous(limits = c(0, 10), breaks = seq(0, 10, 2.5)) +
+  scale_y_continuous(limits = c(0.80, 1.00), breaks = seq(0.80, 1.00, 0.05)) +
+  scale_colour_manual(values = c("Diabetic" = "#FFA500", "Non-diabetic" = "#4169E1")) +
+  labs(
+    title = "Effect of Dialysis and Diabetes on 6-month Survival",
+    x      = "Years on dialysis",
+    y      = "Predicted 6-month Survival Probability",
+    colour = NULL
+  ) +
+  theme_minimal(base_size = 14) 
+
+ggsave("dial_diab_spline.png", width = 9, height = 7)
+```
+
+
+
+
+
+
+
+
+
+# Loop over every date in test set and calculate AUC
+```{r}
+# Define date range
+date_sequence <- seq(as.Date("2022-05-01"), as.Date("2024-05-31"), by = "day")
+
+# Initialize list to store results
+auc_results <- list()
+
+# Track timing
+total_dates <- length(date_sequence)
+start_time <- Sys.time()
+
+cat("Starting AUC calculation for", total_dates, "dates\n")
+#cat("Date range:", as.character(start_date), "to", as.character(end_date), "\n\n")
+
+# Loop through each date
+for (i in seq_along(date_sequence)) {
+  gc()
+  iteration_start <- Sys.time()
+  current_date <- date_sequence[i]
+  prev_month <- current_date - 30
+  
+  cat("Processing", i, "of", total_dates, "- Date:", as.character(current_date), "\n")
+  
+  # Create interval dataset
+  interval_data <- test_data %>%
+    ungroup() %>%
+    filter(month_start <= current_date & 
+           month_start > prev_month & 
+           (end_dt >= current_date | is.na(end_dt)) & 
+           ((tstop - tstart + month_start) > current_date)) %>%
+    mutate(int = i)
+  
+  cat("  Sample size:", nrow(interval_data), "\n")
+  
+  # Calculate time-to-event variables
+  interval_data <- interval_data %>%
+    mutate(
+      time_to_death_det = as.numeric(case_when(
+        !is.na(dt_death_det) ~ dt_death_det - current_date,
+        TRUE ~ NA
+      )),
+      time_to_removal = as.numeric(case_when(
+        !is.na(CAN_REM_DT) & !(CAN_REM_CD %in% c(4,8,13)) ~ CAN_REM_DT - current_date,
+        TRUE ~ NA
+      )),
+      time_to_transplant = as.numeric(case_when(
+        !is.na(dt_tx) ~ dt_tx - current_date,
+        TRUE ~ NA
+      ))
+    ) %>%
+    mutate(
+      time = pmin(time_to_transplant, time_to_removal, time_to_death_det, 180, na.rm = T),
+      outcome = case_when(
+        !is.na(time_to_death_det) & time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+        TRUE ~ 0
+      )
+    )
+  
+  # Rank patients
+  interval_data <- interval_data %>%
+    ungroup() %>%
+    mutate(
+      waiting_time = waiting_time + as.numeric(as.Date("2023-07-01") - month_start),
+      t_dialysis_yrs = t_dialysis_yrs + as.numeric(as.Date("2023-07-01") - month_start)/365
+    ) %>%
+    arrange(desc(waiting_time)) %>%
+    mutate(rank = row_number()) %>%
+    group_by(waiting_time) %>%
+    mutate(
+      rank = first(rank),
+      outcome = case_when(
+        !is.na(time_to_death_det) & time == time_to_death_det & is.na(time_to_transplant) ~ 1,
+        TRUE ~ 0
+      )
+    )
+  
+  # Get model predictions
+  interval_data$kcrs_predict <- predict(test_model, newdata = interval_data, type = "response")
+  
+  # Flip rank predictor
+  interval_data <- interval_data %>%
+    mutate(
+      rank = 1/rank,
+      date = as.character(current_date),
+      time = ifelse(time == 0, 0.001, time)
+    ) %>%
+    ungroup()
+  
+  # Calculate AUC
+  auc_result <- Score(
+    list("k-crs" = interval_data$kcrs_predict, "waiting time" = interval_data$rank),
+    formula = Hist(time, outcome) ~ t_dialysis_yrs + PREV_TX + age_ints + diabetes + diagnosis,
+    data = interval_data %>% mutate(time = ifelse(outcome == 0, time + 0.001, time)),
+    cens.method = "ipcw",
+    cens.model = "cox",
+    conf.int = TRUE,
+    times = 180,
+    metrics = c("auc"),
+    conservative = TRUE,
+    plots = "roc"
+  )
+  
+  # Store results
+  auc_results[[i]] <- list(
+    date = current_date,
+    auc_object = auc_result,
+    auc_values = auc_result$AUC$score
+  )
+  
+  # Calculate and display timing
+  iteration_time <- as.numeric(difftime(Sys.time(), iteration_start, units = "secs"))
+  elapsed_time <- as.numeric(difftime(Sys.time(), start_time, units = "mins"))
+  avg_time_per_iteration <- elapsed_time / i
+  remaining_iterations <- total_dates - i
+  estimated_time_remaining <- avg_time_per_iteration * remaining_iterations
+  
+  cat("  Iteration time:", round(iteration_time, 2), "seconds\n")
+  cat("  Elapsed:", round(elapsed_time, 2), "minutes\n")
+  cat("  Estimated time remaining:", round(estimated_time_remaining, 2), "minutes\n")
+  cat("  Progress:", round(100 * i / total_dates, 1), "%\n\n")
+}
+
+# Calculate total time
+total_time <- as.numeric(difftime(Sys.time(), start_time, units = "mins"))
+cat("========================================\n")
+cat("Completed all", total_dates, "dates\n")
+cat("Total time:", round(total_time, 2), "minutes\n")
+cat("========================================\n\n")
+
+# Extract AUC values into a dataframe
+auc_summary <- do.call(rbind, lapply(auc_results, function(x) {
+  data.frame(
+    date = x$date,
+    x$auc_values
+  )
+}))
+
+print(auc_summary)
+
+
+
+test_data %>%
+    ungroup() %>%
+    filter(month_start <= current_date & 
+           month_start > prev_month & 
+           (end_dt >= current_date | is.na(end_dt)) & 
+           ((tstop - tstart + month_start) > current_date)) %>%
+    mutate(int = i)
+
+
+auc_summary
+kcrs = auc_summary %>%
+  filter(model == "k-crs")
+waiting_time = auc_summary %>%
+  filter(model == "waiting time")
+```
+
+
+# Median AUC and bootstrapped CIs for KCRS
+```{r}
+median_val <- median(kcrs$AUC, na.rm = TRUE)
+
+# 95% CI for median (bootstrap method - most robust)
+library(boot)
+
+# bootstrap function
+median_boot <- function(data, indices) {
+  median(data[indices], na.rm = TRUE)
+}
+
+# run bootstrap
+boot_result <- boot(kcrs$AUC, median_boot, R = 1000)
+
+# get 95% CI
+ci <- boot.ci(boot_result, type = "perc") 
+ci
+median_val
+```
+
+# Median AUC and bootstrapped CIs for waiting time
+```{r}
+median_val <- median(waiting_time$AUC, na.rm = TRUE)
+
+# 95% CI for median (bootstrap method - most robust)
+library(boot)
+
+# bootstrap function
+median_boot <- function(data, indices) {
+  median(data[indices], na.rm = TRUE)
+}
+
+# run bootstrap
+boot_result <- boot(waiting_time$AUC, median_boot, R = 1000)
+
+# get 95% CI
+ci <- boot.ci(boot_result, type = "perc") 
+ci
+median_val
+
+test_model
+```
+
+```{r}
+Overall calib plot
+
+cal_plot_data <- data.frame(
+  predicted = predict(test_model, newdata = eight_sets, type = "response"),
+  observed = eight_sets$outcome
+) %>%
+  mutate(bin = ntile(predicted, 10)) %>%
+  group_by(bin) %>%
+  summarise(
+    mean_predicted = mean(predicted),
+    mean_observed = mean(observed),
+    n = n(),
+    se = sqrt(mean_observed * (1 - mean_observed) / n)
+  )
+
+ggplot(cal_plot_data, aes(x = mean_predicted, y = mean_observed)) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "red") +
+  geom_errorbar(aes(ymin = mean_observed - 1.96*se,
+                    ymax = mean_observed + 1.96*se), width = 0.01) +
+  geom_point(aes(size = n)) +
+  geom_line() +
+  scale_size_continuous(name = "N in bin") +
+  labs(x = "Mean Predicted Probability",
+       y = "Observed Event Rate",
+       title = "Calibration Plot") +
+  theme_minimal() +
+  ylim(c(0,0.15)) +
+  xlim(c(0,0.15))
+```
+# Violin plot of KCRS mortality by waiting time bin
+```{r}
+test_log_odds <- predict(test_model, newdata = eight_sets, type = "link")
+cal_model <- glm(eight_sets$outcome ~ test_log_odds, family = binomial)
+coef(cal_model)
+confint(cal_model)
+
+
+
+summary(first_int$waiting_time)
+first_int = first_int %>%
+  mutate(wait_bin = case_when(
+    waiting_time < 365 ~ "0-1 yr",
+    waiting_time >= 365 & waiting_time < 730 ~ "1-2 yrs",
+    waiting_time >= 730 & waiting_time < 1095 ~ "2-3 yrs",
+    waiting_time >= 1095 & waiting_time < 1460 ~ "3-4 yrs",
+    TRUE ~ NA
+  ))
+
+violin = first_int %>%
+  filter(!is.na(wait_bin))
+
+
+# Violin + boxplot (common and informative)
+ggplot(violin, aes(x = factor(wait_bin, levels = c("0-1 yr", "1-2 yrs", "2-3 yrs", "3-4 yrs")) , y = kcrs_predict)) +
+  geom_violin(fill = "lightblue", alpha = 0.5) +
+  geom_boxplot(width = 0.1, fill = "white", outlier.shape = NA) +
+  theme_minimal() +
+  labs(title = "Mortality Risk by Waiting Time",
+       x = "Waiting time", y = "Risk of death in the next 6 months (K-CRS)")
+
+ggsave("wait_violin.png",width = 9, height = 7)
+```
+
+
+
+# Calibration plot by gender
+```{r}
+# remerge gender data
+cand_gen = read_sas("C:/Users/mwhite10/Downloads/pubsaf2506/cand_kipa.sas7bdat") %>%
+  select(PX_ID, CAN_GENDER)
+
+eight_sets = eight_sets %>%
+  left_join(cand_gen)
+
+cal_plot_data <- data.frame(
+  predicted = predict(test_model, newdata = eight_sets, type = "response"),
+  observed = eight_sets$outcome,
+  race = case_when(
+    eight_sets$CAN_GENDER == "M" ~ "Male",
+    TRUE ~ "Female"
+  )
+) %>%
+  mutate(bin = ntile(predicted, 10)) %>%
+  group_by(bin, race) %>%
+  summarise(
+    mean_predicted = mean(predicted),
+    mean_observed = mean(observed),
+    n = n(),
+    se = sqrt(mean_observed * (1 - mean_observed) / n)
+  )
+
+cal_plot_data
+ggplot(cal_plot_data, aes(x = mean_predicted, y = mean_observed)) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "red") +
+  geom_errorbar(aes(ymin = mean_observed - 1.96*se, 
+                    ymax = mean_observed + 1.96*se), width = 0.005) +
+  geom_point() +
+  geom_line() +
+  scale_size_continuous(name = "N in bin") +
+  labs(x = "Mean Predicted Probability", 
+       y = "Observed Event Rate",
+       title = "Calibration Plot") +
+  theme_minimal() +
+  ylim(c(0,0.15)) +
+  xlim(c(0,0.15)) +
+  facet_wrap(~race)
+
+ggsave("cal_gender_plot.png")
+```
+
+
+# Calibration by race
+```{r}
+cal_plot_data <- data.frame(
+  predicted = predict(test_model, newdata = eight_sets, type = "response"),
+  observed = eight_sets$outcome,
+  race = case_when(
+    # eight_sets$CAN_RACE_SRTR == "BLACK" ~ "Black",
+    # eight_sets$CAN_RACE_SRTR == "ASIAN" ~ "Asian",
+    eight_sets$CAN_RACE_SRTR == "WHITE" ~ "White",
+    TRUE ~ "Non White"
+  )
+) %>%
+  mutate(bin = ntile(predicted, 10)) %>%
+  group_by(bin, race) %>%
+  summarise(
+    mean_predicted = mean(predicted),
+    mean_observed = mean(observed),
+    n = n(),
+    se = sqrt(mean_observed * (1 - mean_observed) / n)
+  )
+
+cal_plot_data
+ggplot(cal_plot_data, aes(x = mean_predicted, y = mean_observed)) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "red") +
+  geom_errorbar(aes(ymin = mean_observed - 1.96*se, 
+                    ymax = mean_observed + 1.96*se), width = 0.005) +
+  geom_point() +
+  geom_line() +
+  scale_size_continuous(name = "N in bin") +
+  labs(x = "Mean Predicted Probability", 
+       y = "Observed Event Rate",
+       title = "Calibration Plot") +
+  theme_minimal() +
+  ylim(c(0,0.15)) +
+  xlim(c(0,0.15)) +
+  facet_wrap(~race)
+
+ggsave("cal_race_plot.png")
+```
+
+# Forest plot of model coefficients
+```{r}
+
+diag_levels <- levels(first_int$diagnosis)
+
+# ── Helper ────────────────────────────────────────────────────────────────────
+rcs_rows <- function(model, grid, ref_row, label_col) {
+  r   <- predict(model, newdata = grid, se.fit = TRUE, type = "link")
+  ref <- r$fit[ref_row]
+  data.frame(
+    term      = grid[[label_col]],
+    coefs     = r$fit - ref,
+    conf.low  = (r$fit - 1.96 * r$se.fit) - ref,
+    conf.high = (r$fit + 1.96 * r$se.fit) - ref
+  )[-ref_row, ]
+}
+
+# ── Base patient grids ────────────────────────────────────────────────────────
+make_grids <- function(diabetes_val) {
+  
+  prevtx <- data.frame(
+    t_dialysis_yrs = 0,
+    age_ints       = 55,
+    PREV_TX        = c(0, 1),
+    diabetes       = diabetes_val,
+    diagnosis      = factor("Hypertension", levels = diag_levels),
+    label          = c("No prev. TX", "Prev. transplant")
+  )
+  
+  diag_levels_panel <- if (diabetes_val == 0) diag_levels[diag_levels != "Diabetes"] else diag_levels
+  
+  diag <- data.frame(
+    t_dialysis_yrs = 0,
+    age_ints       = 55,
+    PREV_TX        = 0,
+    diabetes       = diabetes_val,
+    diagnosis      = factor(diag_levels_panel, levels = diag_levels),
+    label          = paste0(diag_levels_panel, " [v. Hypertension]")
+  )
+  
+  dial <- data.frame(
+    t_dialysis_yrs = c(0, 1, 3, 5),
+    age_ints       = 55,
+    PREV_TX        = 0,
+    diabetes       = diabetes_val,
+    diagnosis      = factor("Hypertension", levels = diag_levels),
+    label          = c("Dial 0 yr", "Dial 1 yr [v. 0]", "Dial 3 yr [v. 0]", "Dial 5 yr [v. 0]")
+  )
+  
+  age <- data.frame(
+    t_dialysis_yrs = 0,
+    age_ints       = c(40, 55, 65, 75),
+    PREV_TX        = 0,
+    diabetes       = diabetes_val,
+    diagnosis      = factor("Hypertension", levels = diag_levels),
+    label          = c("Age 40", "Age 55 [v. 40]", "Age 65 [v. 40]", "Age 75 [v. 40]")
+  )
+  
+  list(prevtx = prevtx, diag = diag, dial = dial, age = age)
+}
+
+grids_nd <- make_grids(0)
+grids_d  <- make_grids(1)
+
+# ── Diabetes row (single point) ───────────────────────────────────────────────
+base_grid <- data.frame(
+  t_dialysis_yrs = 0,
+  age_ints       = 55,
+  PREV_TX        = 0,
+  diabetes       = c(0, 1),
+  diagnosis      = factor("Hypertension", levels = diag_levels),
+  label          = c("No diabetes", "Diabetes")
+)
+
+diabetes_row <- rcs_rows(test_model, base_grid, ref_row = 1, label_col = "label") %>%
+  mutate(panel = "Diabetes")
+
+# ── Get contrasts ─────────────────────────────────────────────────────────────
+ref_diag_row_nd <- which(diag_levels[diag_levels != "Diabetes"] == "Hypertension")
+ref_diag_row_d  <- which(diag_levels == "Hypertension")
+
+get_all_rows <- function(grids, ref_diag_row) {
+  bind_rows(
+    rcs_rows(test_model, grids$prevtx, ref_row = 1,            label_col = "label"),
+    rcs_rows(test_model, grids$diag,   ref_row = ref_diag_row, label_col = "label"),
+    rcs_rows(test_model, grids$dial,   ref_row = 1,            label_col = "label"),
+    rcs_rows(test_model, grids$age,    ref_row = 1,            label_col = "label")
+  )
+}
+
+non_diab_final <- get_all_rows(grids_nd, ref_diag_row_nd) %>%
+  mutate(across(c(coefs, conf.low, conf.high), exp), panel = "No Diabetes")
+
+diab_final <- get_all_rows(grids_d, ref_diag_row_d) %>%
+  mutate(across(c(coefs, conf.low, conf.high), exp), panel = "Diabetes")
+
+diabetes_row <- diabetes_row %>%
+  mutate(across(c(coefs, conf.low, conf.high), exp))
+
+
+
+# ── Manual term ordering ──────────────────────────────────────────────────────
+term_order <- c(
+  "Diabetes",
+  "Prev. transplant",
+  paste0(diag_levels[diag_levels != "Hypertension"], " [v. Hypertension]"),
+  "Dial 1 yr [v. 0]", "Dial 3 yr [v. 0]", "Dial 5 yr [v. 0]",
+  "Age 55 [v. 40]", "Age 65 [v. 40]", "Age 75 [v. 40]"
+)
+
+plot_data <- bind_rows(non_diab_final, diab_final, diabetes_row) %>%
+  mutate(term = factor(term, levels = rev(term_order)))
+
+# ── Forest plot ───────────────────────────────────────────────────────────────
+ggplot(plot_data, aes(x = coefs, y = term, xmin = conf.low, xmax = conf.high,
+                      colour = panel)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_errorbarh(height = 0.25, linewidth = 0.7,
+                 position = position_dodge(width = 0.5)) +
+  geom_point(size = 2.5,
+             position = position_dodge(width = 0.5)) +
+  scale_x_log10(breaks = c(0.25, 0.5, 1, 2, 4),
+                labels = c("0.25", "0.5", "1", "2", "4")) +
+  scale_colour_manual(values = c("No Diabetes" = "#2166ac",
+                                  "Diabetes"    = "#d6604d")) +
+  labs(
+  x      = "Odds Ratio (log scale)",
+  y      = NULL,
+  title  = "Effects of Model Coefficients by Diabetes Status",
+  colour = "Diabetes status"
+) +
+  theme_bw(base_size = 12) +
+  theme(
+    panel.grid.minor = element_blank(),
+    legend.position  = "bottom"
+  )
+
+ggsave("forest_plot.png", width = 10, height = 7)
+```
+
+
